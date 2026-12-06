@@ -1,4 +1,6 @@
 [common]
+# The TAP MAC address is 02:00 plus the low 32 bits
+# of this address. Keep the low 32 bits unique.
 address = fe80::1
 auth = ibs
 ifname = nm0
