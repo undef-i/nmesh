@@ -1648,20 +1648,6 @@ mesh_src_lla_from_frame (const uint8_t *frame, const uint8_t base_lla[16],
 }
 
 
-static bool
-mesh_src_lla_from_ip6 (const uint8_t *frame, size_t frame_len,
-                       uint8_t out_lla[16])
-{
-  if (!frame || !out_lla || frame_len < ETH_HLEN + 40U)
-    return false;
-  uint16_t eth_type = (uint16_t)(((uint16_t)frame[12] << 8) | frame[13]);
-  if (eth_type != ETH_P_IPV6)
-    return false;
-  const uint8_t *ip6 = frame + ETH_HLEN;
-  memcpy (out_lla, ip6 + 8, 16);
-  return IS_LLA_VAL (out_lla);
-}
-
 void
 rt_loc_add (Rt *rt, const uint8_t our_lla[16], uint16_t port, uint8_t tp_mask,
             uint64_t now)
@@ -4211,8 +4197,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
           const uint8_t *frame = pt + VNET_HL;
           uint8_t src_lla[16] = { 0 };
           bool has_frame_src
-              = mesh_src_lla_from_frame (frame, cfg->addr, src_lla)
-                || mesh_src_lla_from_ip6 (frame, pt_len - VNET_HL, src_lla);
+              = mesh_src_lla_from_frame (frame, cfg->addr, src_lla);
           if (has_src && rt_dat_upd (rt, src_ip, src_port, ts))
             {
               if (has_frame_src && memcmp (src_lla, cfg->addr, 16) != 0
@@ -4325,8 +4310,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         const uint8_t *frame = full_l3 + VNET_HL;
         uint8_t src_lla[16] = { 0 };
         bool has_frame_src
-            = mesh_src_lla_from_frame (frame, cfg->addr, src_lla)
-              || mesh_src_lla_from_ip6 (frame, full_len - VNET_HL, src_lla);
+            = mesh_src_lla_from_frame (frame, cfg->addr, src_lla);
         if (hdr->rel_f == 0)
           {
             if (rt_dat_upd (rt, src_ip, src_port, ts))
