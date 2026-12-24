@@ -5,6 +5,7 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <stdio.h>
 
 #define VNET_HL 10
 #define TAP_F_MAX (FRAG_DATA_MAX - VNET_HL)
@@ -25,8 +26,15 @@ extern uint32_t g_rnd_st;
 uint64_t sys_ts (void);
 uint64_t wall_ts (void);
 uint32_t u32_rnd (void);
-bool rt_gw_fnd (const Rt *rt, const uint8_t our_lla[16], bool static_only,
+bool rt_gw_fnd (const Rt *rt, const uint8_t our_mac[6], bool static_only,
                 uint8_t out_ip[16], uint16_t *out_port);
+
+static inline void
+fmt_mac (char *buf, size_t cap, const uint8_t mac[6])
+{
+  snprintf (buf, cap, "%02x:%02x:%02x:%02x:%02x:%02x", mac[0], mac[1],
+            mac[2], mac[3], mac[4], mac[5]);
+}
 
 static inline int32_t
 re_m (const Re *re)
@@ -143,13 +151,13 @@ tnl_inner_l3_cap_get (uint16_t vnet_cap, size_t frame_l3_off)
 static inline size_t
 tnl_frag_pl_cap_get (uint16_t vnet_cap, bool is_relay)
 {
-  size_t frag_oh = sizeof (FragHdr) + (is_relay ? 4U : 0U);
+  size_t frag_oh = sizeof (FragHdr) + (is_relay ? 6U : 0U);
   return (vnet_cap > frag_oh) ? (size_t)(vnet_cap - frag_oh) : 0;
 }
 
 static inline size_t
 pkt_frag_pl_cap_get (bool is_relay)
 {
-  size_t frag_oh = sizeof (FragHdr) + (is_relay ? 4U : 0U);
+  size_t frag_oh = sizeof (FragHdr) + (is_relay ? 6U : 0U);
   return (PKT_PT_MAX > frag_oh) ? (size_t)(PKT_PT_MAX - frag_oh) : 0;
 }

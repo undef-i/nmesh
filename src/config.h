@@ -62,8 +62,17 @@ typedef struct
 
 typedef struct
 {
+  char cidr[64];
+} AddrEnt;
+
+typedef struct
+{
   char ifname[16];
-  uint8_t addr[16];
+  uint8_t mac[6];
+  size_t addr_cnt;
+  size_t addr_cap;
+  AddrEnt *addr_arr;
+  char addrgenmode[16];
   uint16_t port;
   uint16_t mtu;
   bool mtu_probe;
@@ -92,6 +101,7 @@ void cfg_init (Cfg *cfg);
 void cfg_free (Cfg *cfg);
 int cfg_cpy (Cfg *dst, const Cfg *src);
 int str_to_v6 (const char *s, uint8_t out[16]);
+int str_to_mac (const char *s, uint8_t out[6]);
 
 static inline TpProto
 cfg_tp_pick (const Cfg *cfg, uint8_t peer_mask)

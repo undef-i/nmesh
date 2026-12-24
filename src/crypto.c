@@ -233,11 +233,11 @@ ag_mac (AgSt *st, uint8_t mac[AG_MAC_SZ], uint64_t ad_len, uint64_t m_len)
   AgBlk t = st->s[0];
   ag_xor (&t, &t, &st->s[1]);
   ag_xor (&t, &t, &st->s[2]);
-  memcpy (mac, t.b, 16);
+  memcpy (mac, t.b, 6);
   t = st->s[3];
   ag_xor (&t, &t, &st->s[4]);
   ag_xor (&t, &t, &st->s[5]);
-  memcpy (mac + 16, t.b, 16);
+  memcpy (mac + 16, t.b, 6);
 }
 
 static void
@@ -499,19 +499,19 @@ ag_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
 }
 
 static bool
-cry_lla_ok (const uint8_t lla[16])
+cry_mac_ok (const uint8_t mac[6])
 {
-  return lla && IS_LLA_VAL (lla);
+  return mac && MAC_IS_VAL (mac);
 }
 
 static CryPeer *
-cry_peer_fnd_locked (Cry *s, const uint8_t lla[16])
+cry_peer_fnd_locked (Cry *s, const uint8_t mac[6])
 {
-  if (!s || !cry_lla_ok (lla))
+  if (!s || !cry_mac_ok (mac))
     return NULL;
   for (uint32_t i = 0; i < s->peer_cnt; i++)
     {
-      if (memcmp (s->peer_arr[i].lla, lla, 16) == 0)
+      if (memcmp (s->peer_arr[i].mac, mac, 6) == 0)
         return &s->peer_arr[i];
     }
   return NULL;
@@ -532,12 +532,12 @@ cry_peer_fnd_rx_sid_locked (Cry *s, const uint8_t sid[CRY_NONCE_SID_SZ])
 }
 
 static CryPeer *
-cry_peer_get_locked (Cry *s, const uint8_t lla[16])
+cry_peer_get_locked (Cry *s, const uint8_t mac[6])
 {
-  CryPeer *p = cry_peer_fnd_locked (s, lla);
+  CryPeer *p = cry_peer_fnd_locked (s, mac);
   if (p)
     return p;
-  if (!s || !cry_lla_ok (lla))
+  if (!s || !cry_mac_ok (mac))
     return NULL;
   if (s->peer_cnt == s->peer_cap)
     {
@@ -552,7 +552,7 @@ cry_peer_get_locked (Cry *s, const uint8_t lla[16])
     }
   p = &s->peer_arr[s->peer_cnt++];
   memset (p, 0, sizeof (*p));
-  memcpy (p->lla, lla, 16);
+  memcpy (p->mac, mac, 6);
   return p;
 }
 
@@ -665,22 +665,22 @@ cry_kx_pub (Cry *s)
 }
 
 bool
-cry_peer_rekey (Cry *s, const uint8_t our_lla[16],
-                const uint8_t peer_lla[16],
+cry_peer_rekey (Cry *s, const uint8_t our_mac[6],
+                const uint8_t peer_mac[6],
                 const uint8_t peer_pk[CRY_KX_PUB_SZ])
 {
-  if (!s || !cry_lla_ok (our_lla) || !cry_lla_ok (peer_lla) || !peer_pk
-      || memcmp (our_lla, peer_lla, 16) == 0)
+  if (!s || !cry_mac_ok (our_mac) || !cry_mac_ok (peer_mac) || !peer_pk
+      || memcmp (our_mac, peer_mac, 6) == 0)
     return false;
   uint8_t shared[crypto_scalarmult_BYTES];
   if (crypto_scalarmult (shared, s->kx_sk, peer_pk) != 0)
     return false;
-  bool our_low = memcmp (our_lla, peer_lla, 16) < 0;
-  const uint8_t *low_lla = our_low ? our_lla : peer_lla;
-  const uint8_t *high_lla = our_low ? peer_lla : our_lla;
+  bool our_low = memcmp (our_mac, peer_mac, 6) < 0;
+  const uint8_t *low_mac = our_low ? our_mac : peer_mac;
+  const uint8_t *high_mac = our_low ? peer_mac : our_mac;
   const uint8_t *low_pk = our_low ? s->kx_pk : peer_pk;
   const uint8_t *high_pk = our_low ? peer_pk : s->kx_pk;
-  uint8_t seed[1U + crypto_scalarmult_BYTES + 32U + 2U * CRY_KX_PUB_SZ];
+  uint8_t seed[1U + crypto_scalarmult_BYTES + 12U + 2U * CRY_KX_PUB_SZ];
   uint8_t low_to_high[32];
   uint8_t high_to_low[32];
   uint8_t low_to_high_sid[CRY_NONCE_SID_SZ];
@@ -689,10 +689,10 @@ cry_peer_rekey (Cry *s, const uint8_t our_lla[16],
   size_t kdf_key_len = s->auth_ibs ? 0 : sizeof (s->key);
   seed[0] = CRY_KDF_DOM_KEY_L2H;
   memcpy (seed + 1U, shared, sizeof (shared));
-  memcpy (seed + 1U + sizeof (shared), low_lla, 16);
-  memcpy (seed + 1U + sizeof (shared) + 16U, high_lla, 16);
-  memcpy (seed + 1U + sizeof (shared) + 32U, low_pk, CRY_KX_PUB_SZ);
-  memcpy (seed + 1U + sizeof (shared) + 32U + CRY_KX_PUB_SZ, high_pk,
+  memcpy (seed + 1U + sizeof (shared), low_mac, 6);
+  memcpy (seed + 1U + sizeof (shared) + 6U, high_mac, 6);
+  memcpy (seed + 1U + sizeof (shared) + 12U, low_pk, CRY_KX_PUB_SZ);
+  memcpy (seed + 1U + sizeof (shared) + 12U + CRY_KX_PUB_SZ, high_pk,
           CRY_KX_PUB_SZ);
   crypto_generichash (low_to_high, sizeof (low_to_high), seed, sizeof (seed),
                       kdf_key, kdf_key_len);
@@ -707,7 +707,7 @@ cry_peer_rekey (Cry *s, const uint8_t our_lla[16],
                       sizeof (seed), kdf_key, kdf_key_len);
 
   pthread_mutex_lock (&s->mtx);
-  CryPeer *p = cry_peer_get_locked (s, peer_lla);
+  CryPeer *p = cry_peer_get_locked (s, peer_mac);
   if (p)
     {
       memcpy (p->peer_pk, peer_pk, CRY_KX_PUB_SZ);
@@ -750,27 +750,27 @@ cry_rx_sid_known (Cry *s, const uint8_t sid[CRY_NONCE_SID_SZ])
 }
 
 bool
-cry_peer_ready (Cry *s, const uint8_t peer_lla[16])
+cry_peer_ready (Cry *s, const uint8_t peer_mac[6])
 {
   bool ok = false;
-  if (!s || !cry_lla_ok (peer_lla))
+  if (!s || !cry_mac_ok (peer_mac))
     return false;
   pthread_mutex_lock (&s->mtx);
-  CryPeer *p = cry_peer_fnd_locked (s, peer_lla);
+  CryPeer *p = cry_peer_fnd_locked (s, peer_mac);
   ok = p && p->ready;
   pthread_mutex_unlock (&s->mtx);
   return ok;
 }
 
 void
-cry_peer_drop (Cry *s, const uint8_t peer_lla[16])
+cry_peer_drop (Cry *s, const uint8_t peer_mac[6])
 {
-  if (!s || !cry_lla_ok (peer_lla))
+  if (!s || !cry_mac_ok (peer_mac))
     return;
   pthread_mutex_lock (&s->mtx);
   for (uint32_t i = 0; i < s->peer_cnt; i++)
     {
-      if (memcmp (s->peer_arr[i].lla, peer_lla, 16) != 0)
+      if (memcmp (s->peer_arr[i].mac, peer_mac, 6) != 0)
         continue;
       sodium_memzero (&s->peer_arr[i], sizeof (CryPeer));
       if (i + 1 < s->peer_cnt)
@@ -792,7 +792,7 @@ cry_enc_cnt (const Cry *s, uint64_t cnt, const uint8_t *pt, size_t pt_len,
 }
 
 int
-cry_enc_cnt_to (Cry *s, const uint8_t dst_lla[16], uint64_t cnt,
+cry_enc_cnt_to (Cry *s, const uint8_t dst_mac[6], uint64_t cnt,
                 const uint8_t *pt, size_t pt_len, const uint8_t *ad,
                 size_t ad_len, uint8_t nonce[CRY_NONCE_WIRE_SZ],
                 uint8_t mac[CRY_MAC_SZ], uint8_t *ct)
@@ -800,10 +800,10 @@ cry_enc_cnt_to (Cry *s, const uint8_t dst_lla[16], uint64_t cnt,
   uint8_t key[32];
   uint8_t sid[CRY_NONCE_SID_SZ];
   bool keyed = false;
-  if (s && cry_lla_ok (dst_lla))
+  if (s && cry_mac_ok (dst_mac))
     {
       pthread_mutex_lock (&s->mtx);
-      CryPeer *p = cry_peer_fnd_locked (s, dst_lla);
+      CryPeer *p = cry_peer_fnd_locked (s, dst_mac);
       if (p && p->ready)
         {
           memcpy (key, p->tx_key, sizeof (key));
@@ -831,12 +831,12 @@ cry_enc (Cry *s, const uint8_t *pt, size_t pt_len, const uint8_t *ad,
 }
 
 int
-cry_enc_to (Cry *s, const uint8_t dst_lla[16], const uint8_t *pt,
+cry_enc_to (Cry *s, const uint8_t dst_mac[6], const uint8_t *pt,
             size_t pt_len, const uint8_t *ad, size_t ad_len,
             uint8_t nonce[CRY_NONCE_WIRE_SZ], uint8_t mac[CRY_MAC_SZ],
             uint8_t *ct)
 {
-  return cry_enc_cnt_to (s, dst_lla, cry_cnt_take (s, 1), pt, pt_len, ad,
+  return cry_enc_cnt_to (s, dst_mac, cry_cnt_take (s, 1), pt, pt_len, ad,
                          ad_len, nonce, mac, ct);
 }
 
@@ -849,35 +849,35 @@ cry_dec (Cry *s, const uint8_t *ct, size_t ct_len, const uint8_t *ad,
 }
 
 int
-cry_dec_from (Cry *s, const uint8_t src_lla[16], const uint8_t *ct,
+cry_dec_from (Cry *s, const uint8_t src_mac[6], const uint8_t *ct,
               size_t ct_len, const uint8_t *ad, size_t ad_len,
               const uint8_t nonce[CRY_NONCE_WIRE_SZ],
               const uint8_t mac[CRY_MAC_SZ], uint8_t *pt,
-              uint8_t matched_lla[16], bool *sid_hit)
+              uint8_t matched_mac[6], bool *sid_hit)
 {
-  if (matched_lla)
-    memset (matched_lla, 0, 16);
+  if (matched_mac)
+    memset (matched_mac, 0, 6);
   if (sid_hit)
     *sid_hit = false;
   if (s)
     {
       uint8_t key[32];
-      uint8_t lla[16];
+      uint8_t peer_mac[6];
       bool keyed = false;
       memset (key, 0, sizeof (key));
-      memset (lla, 0, sizeof (lla));
+      memset (peer_mac, 0, sizeof (peer_mac));
       pthread_mutex_lock (&s->mtx);
       CryPeer *p = cry_peer_fnd_rx_sid_locked (s, nonce);
-      if (!p && cry_lla_ok (src_lla))
+      if (!p && cry_mac_ok (src_mac))
         {
-          p = cry_peer_fnd_locked (s, src_lla);
+          p = cry_peer_fnd_locked (s, src_mac);
           if (p && memcmp (p->rx_sid, nonce, CRY_NONCE_SID_SZ) != 0)
             p = NULL;
         }
       if (p && p->ready)
         {
           memcpy (key, p->rx_key, sizeof (key));
-          memcpy (lla, p->lla, sizeof (lla));
+          memcpy (peer_mac, p->mac, sizeof (peer_mac));
           keyed = true;
           if (sid_hit)
             *sid_hit = true;
@@ -890,12 +890,12 @@ cry_dec_from (Cry *s, const uint8_t src_lla[16], const uint8_t *ct,
           sodium_memzero (key, sizeof (key));
           if (rc == 0)
             {
-              if (matched_lla)
-                memcpy (matched_lla, lla, 16);
-              sodium_memzero (lla, sizeof (lla));
+              if (matched_mac)
+                memcpy (matched_mac, peer_mac, 6);
+              sodium_memzero (peer_mac, sizeof (peer_mac));
               return 0;
             }
-          sodium_memzero (lla, sizeof (lla));
+          sodium_memzero (peer_mac, sizeof (peer_mac));
         }
     }
   return -1;

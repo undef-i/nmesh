@@ -53,8 +53,8 @@ static uint32_t tp_conn_rx_frame_max (const TpConn *conn);
 static void tp_send_cache_note (TpRt *tp, const TpConn *conn);
 static void tp_tx_ring_free (TpTxRing *ring);
 static bool tp_ip_is_zero (const uint8_t ip[16]);
-static bool tp_lla_is_zero (const uint8_t lla[16]);
-static uint32_t tp_hash_lla (const uint8_t lla[16]);
+static bool tp_mac_is_zero (const uint8_t mac[6]);
+static uint32_t tp_hash_mac (const uint8_t mac[6]);
 static uint32_t tp_hash_ep (const uint8_t ip[16], uint16_t port);
 static uint32_t tp_flow_hash_norm (uint32_t flow_hash);
 static ssize_t tp_sock_writev (int fd, const struct iovec *iov, int iovcnt,
@@ -100,10 +100,10 @@ static _Thread_local uint8_t *g_tp_wire_tx_buf = NULL;
 static _Thread_local uint32_t g_tp_wire_tx_cap = 0;
 
 static bool
-tp_inbound_static_ok (const Rt *rt, const uint8_t peer_lla[16],
+tp_inbound_static_ok (const Rt *rt, const uint8_t peer_mac[6],
                       const uint8_t ip[16], uint16_t port)
 {
-  if (!rt || !peer_lla || !ip || port == 0 || tp_lla_is_zero (peer_lla)
+  if (!rt || !peer_mac || !ip || port == 0 || tp_mac_is_zero (peer_mac)
       || tp_ip_is_zero (ip))
     return false;
   for (uint32_t i = 0; i < rt->cnt; i++)
@@ -111,7 +111,7 @@ tp_inbound_static_ok (const Rt *rt, const uint8_t peer_lla[16],
       const Re *re = &rt->re_arr[i];
       if (re->state == RT_DED || re->r2d != 0 || !re->is_static)
         continue;
-      if (memcmp (re->lla, peer_lla, 16) != 0)
+      if (memcmp (re->mac, peer_mac, 6) != 0)
         continue;
       if (memcmp (re->ep_ip, ip, 16) != 0 || re->ep_port != port)
         continue;
@@ -457,7 +457,7 @@ tp_pkt_enc (Cry *s, uint8_t pkt_type, const uint8_t *payload, size_t pl_len,
 }
 
 static uint8_t *
-tp_ping_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
+tp_ping_bld (Cry *s, const uint8_t our_mac[6], uint16_t our_port,
              uint64_t ts, uint64_t sid, uint64_t prb_tok,
              const uint8_t kx_pk[TP_KX_PUB_SZ], uint8_t *buf,
              size_t *out_len)
@@ -467,13 +467,13 @@ tp_ping_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
       uint8_t payload[TP_PING_KX_PL_SZ];
       tp_u64_wr (payload, ts);
       tp_u64_wr (payload + 8, sid);
-      memcpy (payload + 16, our_lla, 16);
-      tp_u16_wr (payload + 32, our_port);
-      tp_u64_wr (payload + 34, prb_tok);
+      memcpy (payload + 16, our_mac, 6);
+      tp_u16_wr (payload + 22, our_port);
+      tp_u64_wr (payload + 24, prb_tok);
       memcpy (payload + PING_PL_SZ, cry_kx_pub (s), CRY_KX_PUB_SZ);
       memcpy (payload + PING_PL_SZ + CRY_KX_PUB_SZ, kx_pk, TP_KX_PUB_SZ);
       uint8_t sig[IBS_SIG_SZ];
-      if (!ibs_sign (s->ibs_sk, our_lla, 16, payload, sizeof (payload), sig))
+      if (!ibs_sign (s->ibs_sk, our_mac, 6, payload, sizeof (payload), sig))
         {
           *out_len = 0;
           return NULL;
@@ -493,9 +493,9 @@ tp_ping_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
   uint8_t payload[PKT_PT_MAX];
   tp_u64_wr (payload, ts);
   tp_u64_wr (payload + 8, sid);
-  memcpy (payload + 16, our_lla, 16);
-  tp_u16_wr (payload + 32, our_port);
-  tp_u64_wr (payload + 34, prb_tok);
+  memcpy (payload + 16, our_mac, 6);
+  tp_u16_wr (payload + 22, our_port);
+  tp_u64_wr (payload + 24, prb_tok);
   memcpy (payload + PING_PL_SZ, kx_pk, TP_KX_PUB_SZ);
   memcpy (payload + PING_PL_SZ + TP_KX_PUB_SZ, cry_kx_pub (s),
           CRY_KX_PUB_SZ);
@@ -507,7 +507,7 @@ tp_ping_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
 }
 
 static uint8_t *
-tp_pong_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
+tp_pong_bld (Cry *s, const uint8_t our_mac[6], uint16_t our_port,
              uint64_t o_ts, uint64_t sid, uint64_t rx_ts, uint64_t prb_tok,
              const uint8_t kx_pk[TP_KX_PUB_SZ], uint8_t *buf,
              size_t *out_len)
@@ -517,14 +517,14 @@ tp_pong_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
       uint8_t payload[TP_PONG_KX_PL_SZ];
       tp_u64_wr (payload, o_ts);
       tp_u64_wr (payload + 8, sid);
-      memcpy (payload + 16, our_lla, 16);
-      tp_u16_wr (payload + 32, our_port);
-      tp_u64_wr (payload + 34, rx_ts);
-      tp_u64_wr (payload + 42, prb_tok);
+      memcpy (payload + 16, our_mac, 6);
+      tp_u16_wr (payload + 22, our_port);
+      tp_u64_wr (payload + 24, rx_ts);
+      tp_u64_wr (payload + 32, prb_tok);
       memcpy (payload + PONG_PL_SZ, cry_kx_pub (s), CRY_KX_PUB_SZ);
       memcpy (payload + PONG_PL_SZ + CRY_KX_PUB_SZ, kx_pk, TP_KX_PUB_SZ);
       uint8_t sig[IBS_SIG_SZ];
-      if (!ibs_sign (s->ibs_sk, our_lla, 16, payload, sizeof (payload), sig))
+      if (!ibs_sign (s->ibs_sk, our_mac, 6, payload, sizeof (payload), sig))
         {
           *out_len = 0;
           return NULL;
@@ -544,10 +544,10 @@ tp_pong_bld (Cry *s, const uint8_t our_lla[16], uint16_t our_port,
   uint8_t payload[PKT_PT_MAX];
   tp_u64_wr (payload, o_ts);
   tp_u64_wr (payload + 8, sid);
-  memcpy (payload + 16, our_lla, 16);
-  tp_u16_wr (payload + 32, our_port);
-  tp_u64_wr (payload + 34, rx_ts);
-  tp_u64_wr (payload + 42, prb_tok);
+  memcpy (payload + 16, our_mac, 6);
+  tp_u16_wr (payload + 22, our_port);
+  tp_u64_wr (payload + 24, rx_ts);
+  tp_u64_wr (payload + 32, prb_tok);
   memcpy (payload + PONG_PL_SZ, kx_pk, TP_KX_PUB_SZ);
   memcpy (payload + PONG_PL_SZ + TP_KX_PUB_SZ, cry_kx_pub (s),
           CRY_KX_PUB_SZ);
@@ -656,8 +656,8 @@ tp_send_cache_note (TpRt *tp, const TpConn *conn)
   if (idx == TP_IDX_INV)
     return;
   if (tp->peer_hot_idx && tp->peer_hot_cap > 0 && conn->auth
-      && !tp_lla_is_zero (conn->peer_lla))
-    tp->peer_hot_idx[tp_hash_lla (conn->peer_lla) & (tp->peer_hot_cap - 1U)]
+      && !tp_mac_is_zero (conn->peer_mac))
+    tp->peer_hot_idx[tp_hash_mac (conn->peer_mac) & (tp->peer_hot_cap - 1U)]
       = idx;
   if (tp->ep_hot_idx && tp->ep_hot_cap > 0 && conn->route_port != 0
       && !tp_ip_is_zero (conn->route_ip))
@@ -737,9 +737,16 @@ tp_ip_is_zero (const uint8_t ip[16])
 }
 
 static bool
-tp_lla_is_zero (const uint8_t lla[16])
+tp_mac_is_zero (const uint8_t mac[6])
 {
-  return tp_ip_is_zero (lla);
+  if (!mac)
+    return true;
+  for (int i = 0; i < 6; i++)
+    {
+      if (mac[i] != 0)
+        return false;
+    }
+  return true;
 }
 
 static uint32_t
@@ -752,19 +759,22 @@ tp_hash_mix64 (uint64_t x)
 }
 
 static uint32_t
-tp_hash_lla (const uint8_t lla[16])
+tp_hash_mac (const uint8_t mac[6])
 {
-  uint64_t lo = 0;
-  uint64_t hi = 0;
-  memcpy (&lo, lla, sizeof (lo));
-  memcpy (&hi, lla + sizeof (lo), sizeof (hi));
-  return tp_hash_mix64 (lo) ^ tp_hash_mix64 (hi);
+  uint64_t v = 0;
+  memcpy (&v, mac, 6);
+  return tp_hash_mix64 (v);
 }
 
 static uint32_t
 tp_hash_ep (const uint8_t ip[16], uint16_t port)
 {
-  return tp_hash_lla (ip) ^ ((uint32_t)port * 0x9e3779b1U);
+  uint64_t lo = 0;
+  uint64_t hi = 0;
+  memcpy (&lo, ip, sizeof (lo));
+  memcpy (&hi, ip + sizeof (lo), sizeof (hi));
+  return (tp_hash_mix64 (lo) ^ tp_hash_mix64 (hi))
+         ^ ((uint32_t)port * 0x9e3779b1U);
 }
 
 static uint32_t
@@ -850,16 +860,16 @@ tp_conn_txq_forget (TpRt *tp, TpConn *conn)
 }
 
 static bool
-tp_conn_peer_match (const TpConn *conn, const uint8_t peer_lla[16])
+tp_conn_peer_match (const TpConn *conn, const uint8_t peer_mac[6])
 {
-  if (!conn || conn->fd < 0 || !peer_lla || tp_lla_is_zero (peer_lla)
-      || tp_lla_is_zero (conn->peer_lla))
+  if (!conn || conn->fd < 0 || !peer_mac || tp_mac_is_zero (peer_mac)
+      || tp_mac_is_zero (conn->peer_mac))
     return false;
-  return memcmp (conn->peer_lla, peer_lla, 16) == 0;
+  return memcmp (conn->peer_mac, peer_mac, 6) == 0;
 }
 
 static int
-tp_conn_cmp (const uint8_t our_lla[16], const TpConn *a, const TpConn *b)
+tp_conn_cmp (const uint8_t our_mac[6], const TpConn *a, const TpConn *b)
 {
   if (!a || !b)
     return a ? 1 : (b ? -1 : 0);
@@ -868,9 +878,9 @@ tp_conn_cmp (const uint8_t our_lla[16], const TpConn *a, const TpConn *b)
   if (a->st != b->st)
     return (a->st == TP_ST_ESTABLISHED) ? 1 : -1;
 
-  bool a_pref_out = memcmp (our_lla, a->peer_lla, 16) > 0;
+  bool a_pref_out = memcmp (our_mac, a->peer_mac, 6) > 0;
   bool a_pref = a_pref_out ? !a->inbound : a->inbound;
-  bool b_pref_out = memcmp (our_lla, b->peer_lla, 16) > 0;
+  bool b_pref_out = memcmp (our_mac, b->peer_mac, 6) > 0;
   bool b_pref = b_pref_out ? !b->inbound : b->inbound;
   if (a_pref != b_pref)
     return a_pref ? 1 : -1;
@@ -883,32 +893,32 @@ tp_conn_cmp (const uint8_t our_lla[16], const TpConn *a, const TpConn *b)
 }
 
 static void
-tp_conn_dedup_peer (TpRt *tp, int epfd, const uint8_t our_lla[16],
-                    const uint8_t peer_lla[16])
+tp_conn_dedup_peer (TpRt *tp, int epfd, const uint8_t our_mac[6],
+                    const uint8_t peer_mac[6])
 {
-  if (!tp || !our_lla || !peer_lla || tp_lla_is_zero (peer_lla))
+  if (!tp || !our_mac || !peer_mac || tp_mac_is_zero (peer_mac))
     return;
 
   for (uint32_t i = 0; i < tp->conn_cap; i++)
     {
       TpConn *conn = tp->conn_arr[i];
-      if (!tp_conn_peer_match (conn, peer_lla))
+      if (!tp_conn_peer_match (conn, peer_mac))
         continue;
       TpConn *best = conn;
       for (uint32_t j = i + 1U; j < tp->conn_cap; j++)
         {
           TpConn *cand = tp->conn_arr[j];
-          if (!tp_conn_peer_match (cand, peer_lla))
+          if (!tp_conn_peer_match (cand, peer_mac))
             continue;
           if (cand->lane_hash != conn->lane_hash)
             continue;
-          if (tp_conn_cmp (our_lla, cand, best) > 0)
+          if (tp_conn_cmp (our_mac, cand, best) > 0)
             best = cand;
         }
       for (uint32_t j = i; j < tp->conn_cap; j++)
         {
           TpConn *cand = tp->conn_arr[j];
-          if (cand == best || !tp_conn_peer_match (cand, peer_lla))
+          if (cand == best || !tp_conn_peer_match (cand, peer_mac))
             continue;
           if (cand->lane_hash != best->lane_hash)
             continue;
@@ -1383,8 +1393,8 @@ tp_conn_close (TpRt *tp, int epfd, TpConn *conn)
 {
   if (!tp || !conn)
     return;
-  if (g_tp_adm && conn->auth && IS_LLA_VAL (conn->peer_lla))
-    adm_tcp_close (g_tp_adm, conn->peer_lla);
+  if (g_tp_adm && conn->auth && MAC_IS_VAL (conn->peer_mac))
+    adm_tcp_close (g_tp_adm, conn->peer_mac);
   uint32_t idx = tp_conn_idx (tp, conn);
   int fd = conn->fd;
   tp_conn_txq_forget (tp, conn);
@@ -1503,16 +1513,16 @@ tp_conn_by_fd (TpRt *tp, int fd)
 }
 
 static TpConn *
-tp_conn_by_peer (TpRt *tp, const uint8_t peer_lla[16])
+tp_conn_by_peer (TpRt *tp, const uint8_t peer_mac[6])
 {
-  if (!tp || !peer_lla)
+  if (!tp || !peer_mac)
     return NULL;
   for (uint32_t i = 0; i < tp->conn_cap; i++)
     {
       TpConn *conn = tp->conn_arr[i];
       if (!conn || conn->fd < 0 || !conn->auth)
         continue;
-      if (tp_conn_peer_match (conn, peer_lla))
+      if (tp_conn_peer_match (conn, peer_mac))
         return conn;
     }
   return NULL;
@@ -1537,19 +1547,19 @@ tp_conn_by_ep (TpRt *tp, const uint8_t ip[16], uint16_t port)
 
 static TpConn *
 tp_conn_hot_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
-                    const uint8_t peer_lla[16], bool has_peer)
+                    const uint8_t peer_mac[6], bool has_peer)
 {
   if (!tp || !ip || port == 0)
     return NULL;
   if (has_peer && tp->peer_hot_idx && tp->peer_hot_cap > 0)
     {
-      uint32_t idx = tp->peer_hot_idx[tp_hash_lla (peer_lla)
+      uint32_t idx = tp->peer_hot_idx[tp_hash_mac (peer_mac)
                                       & (tp->peer_hot_cap - 1U)];
       if (idx != TP_IDX_INV && idx < tp->conn_cap)
         {
           TpConn *conn = tp->conn_arr[idx];
           if (conn && conn->st == TP_ST_ESTABLISHED && conn->auth
-              && tp_conn_peer_match (conn, peer_lla))
+              && tp_conn_peer_match (conn, peer_mac))
             return conn;
         }
     }
@@ -1571,20 +1581,20 @@ tp_conn_hot_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
 
 static bool
 tp_conn_route_match (const TpConn *conn, const uint8_t ip[16], uint16_t port,
-                     const uint8_t peer_lla[16], bool has_peer)
+                     const uint8_t peer_mac[6], bool has_peer)
 {
   if (!conn || conn->fd < 0 || !ip || port == 0)
     return false;
   if (memcmp (conn->route_ip, ip, 16) != 0 || conn->route_port != port)
     return false;
-  if (has_peer && !tp_conn_peer_match (conn, peer_lla))
+  if (has_peer && !tp_conn_peer_match (conn, peer_mac))
     return false;
   return true;
 }
 
 static bool
 tp_flow_ent_match (const TpFlowEnt *ent, const uint8_t ip[16], uint16_t port,
-                   const uint8_t peer_lla[16], bool has_peer,
+                   const uint8_t peer_mac[6], bool has_peer,
                    uint32_t flow_hash)
 {
   if (!ent || !ip || port == 0 || flow_hash == 0)
@@ -1593,7 +1603,7 @@ tp_flow_ent_match (const TpFlowEnt *ent, const uint8_t ip[16], uint16_t port,
     return false;
   if (has_peer)
     {
-      if (memcmp (ent->peer_lla, peer_lla, 16) != 0)
+      if (memcmp (ent->peer_mac, peer_mac, 6) != 0)
         return false;
     }
   else if (ent->route_port != port || memcmp (ent->route_ip, ip, 16) != 0)
@@ -1603,16 +1613,16 @@ tp_flow_ent_match (const TpFlowEnt *ent, const uint8_t ip[16], uint16_t port,
 
 static bool
 tp_conn_flow_peer_match (const TpConn *conn, const uint8_t ip[16],
-                         uint16_t port, const uint8_t peer_lla[16],
+                         uint16_t port, const uint8_t peer_mac[6],
                          bool has_peer)
 {
-  return has_peer ? tp_conn_peer_match (conn, peer_lla)
-                  : tp_conn_route_match (conn, ip, port, peer_lla, has_peer);
+  return has_peer ? tp_conn_peer_match (conn, peer_mac)
+                  : tp_conn_route_match (conn, ip, port, peer_mac, has_peer);
 }
 
 static TpConn *
 tp_flow_idx_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
-                    const uint8_t peer_lla[16], bool has_peer,
+                    const uint8_t peer_mac[6], bool has_peer,
                     uint32_t flow_hash, uint64_t now)
 {
   if (!tp || !tp->flow_arr)
@@ -1621,12 +1631,12 @@ tp_flow_idx_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
   for (uint32_t i = 0; i < tp->flow_cnt; i++)
     {
       TpFlowEnt *ent = &tp->flow_arr[i];
-      if (!tp_flow_ent_match (ent, ip, port, peer_lla, has_peer, flow_hash))
+      if (!tp_flow_ent_match (ent, ip, port, peer_mac, has_peer, flow_hash))
         continue;
       if (ent->conn_idx < tp->conn_cap)
         {
           TpConn *conn = tp->conn_arr[ent->conn_idx];
-          if (tp_conn_flow_peer_match (conn, ip, port, peer_lla, has_peer))
+          if (tp_conn_flow_peer_match (conn, ip, port, peer_mac, has_peer))
             {
               ent->ts = now;
               return conn;
@@ -1641,7 +1651,7 @@ tp_flow_idx_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
 
 static bool
 tp_flow_idx_note (TpRt *tp, const uint8_t ip[16], uint16_t port,
-                  const uint8_t peer_lla[16], bool has_peer,
+                  const uint8_t peer_mac[6], bool has_peer,
                   uint32_t flow_hash, const TpConn *conn, uint64_t now)
 {
   if (!tp || !ip || port == 0 || flow_hash == 0 || !conn)
@@ -1652,7 +1662,7 @@ tp_flow_idx_note (TpRt *tp, const uint8_t ip[16], uint16_t port,
   for (uint32_t i = 0; i < tp->flow_cnt; i++)
     {
       TpFlowEnt *ent = &tp->flow_arr[i];
-      if (!tp_flow_ent_match (ent, ip, port, peer_lla, has_peer, flow_hash))
+      if (!tp_flow_ent_match (ent, ip, port, peer_mac, has_peer, flow_hash))
         continue;
       ent->conn_idx = conn_idx;
       ent->ts = now;
@@ -1664,7 +1674,7 @@ tp_flow_idx_note (TpRt *tp, const uint8_t ip[16], uint16_t port,
   memset (ent, 0, sizeof (*ent));
   memcpy (ent->route_ip, ip, 16);
   if (has_peer)
-    memcpy (ent->peer_lla, peer_lla, 16);
+    memcpy (ent->peer_mac, peer_mac, 6);
   ent->route_port = port;
   ent->flow_hash = flow_hash;
   ent->conn_idx = conn_idx;
@@ -1675,7 +1685,7 @@ tp_flow_idx_note (TpRt *tp, const uint8_t ip[16], uint16_t port,
 
 static TpConn *
 tp_conn_lane_pick (TpRt *tp, const uint8_t ip[16], uint16_t port,
-                   const uint8_t peer_lla[16], bool has_peer)
+                   const uint8_t peer_mac[6], bool has_peer)
 {
   if (!tp || !ip || port == 0)
     return NULL;
@@ -1683,7 +1693,7 @@ tp_conn_lane_pick (TpRt *tp, const uint8_t ip[16], uint16_t port,
   for (uint32_t i = 0; i < tp->conn_cap; i++)
     {
       TpConn *conn = tp->conn_arr[i];
-      if (!tp_conn_flow_peer_match (conn, ip, port, peer_lla, has_peer))
+      if (!tp_conn_flow_peer_match (conn, ip, port, peer_mac, has_peer))
         continue;
       if (conn->tx_bp)
         continue;
@@ -1695,7 +1705,7 @@ tp_conn_lane_pick (TpRt *tp, const uint8_t ip[16], uint16_t port,
 
 static TpConn *
 tp_conn_flow_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
-                     const uint8_t peer_lla[16], bool has_peer,
+                     const uint8_t peer_mac[6], bool has_peer,
                      uint32_t flow_hash)
 {
   if (!tp || !ip || port == 0 || flow_hash == 0)
@@ -1703,7 +1713,7 @@ tp_conn_flow_lookup (TpRt *tp, const uint8_t ip[16], uint16_t port,
   for (uint32_t i = 0; i < tp->conn_cap; i++)
     {
       TpConn *conn = tp->conn_arr[i];
-      if (!tp_conn_flow_peer_match (conn, ip, port, peer_lla, has_peer))
+      if (!tp_conn_flow_peer_match (conn, ip, port, peer_mac, has_peer))
         continue;
       if (conn->lane_hash == flow_hash)
         return conn;
@@ -1881,10 +1891,10 @@ tp_send_hello (TpConn *conn)
   if (conn->auth_tok == 0)
     conn->auth_tok = tp_auth_tok_new ();
   if (conn->auth)
-    ping_bld (g_tp_cry, g_tp_cfg->addr, g_tp_cfg->port, wall_ts (), g_tp_sid,
+    ping_bld (g_tp_cry, g_tp_cfg->mac, g_tp_cfg->port, wall_ts (), g_tp_sid,
               conn->auth_tok, ping_buf, &ping_len);
   else if (tp_kx_ensure (conn))
-    tp_ping_bld (g_tp_cry, g_tp_cfg->addr, g_tp_cfg->port, wall_ts (), g_tp_sid,
+    tp_ping_bld (g_tp_cry, g_tp_cfg->mac, g_tp_cfg->port, wall_ts (), g_tp_sid,
                  conn->auth_tok, conn->wire_kx_pk, ping_buf, &ping_len);
   else
     return false;
@@ -1904,7 +1914,7 @@ tp_conn_route_sync (TpConn *conn, const Rt *rt)
     return;
   uint8_t route_ip[16] = { 0 };
   uint16_t route_port = 0;
-  if (rt_peer_ep_fnd (rt, conn->peer_lla, route_ip, &route_port))
+  if (rt_peer_ep_fnd (rt, conn->peer_mac, route_ip, &route_port))
     {
       memcpy (conn->route_ip, route_ip, 16);
       conn->route_port = route_port;
@@ -1913,13 +1923,13 @@ tp_conn_route_sync (TpConn *conn, const Rt *rt)
 
 static bool
 tp_conn_auth_finish (TpRt *tp, int epfd, TpConn *conn, Rt *rt,
-                     const Cfg *cfg, const uint8_t peer_lla[16],
+                     const Cfg *cfg, const uint8_t peer_mac[6],
                      uint64_t peer_sid, uint16_t peer_port)
 {
-  if (!tp || !conn || !cfg || !peer_lla)
+  if (!tp || !conn || !cfg || !peer_mac)
     return false;
   if (conn->inbound && !cfg->p2p
-      && !tp_inbound_static_ok (rt, peer_lla, conn->sock_ip, peer_port))
+      && !tp_inbound_static_ok (rt, peer_mac, conn->sock_ip, peer_port))
     {
       tp_conn_close (tp, epfd, conn);
       return false;
@@ -1934,15 +1944,15 @@ tp_conn_auth_finish (TpRt *tp, int epfd, TpConn *conn, Rt *rt,
   uint64_t now = sys_ts ();
   if (g_tp_cry && g_tp_cry->auth_ibs && g_tp_adm
       && conn->route_port != 0 && !tp_ip_is_zero (conn->route_ip))
-    adm_tcp_auth (g_tp_adm, g_tp_cry, rt, g_tp_adv, cfg, peer_lla,
+    adm_tcp_auth (g_tp_adm, g_tp_cry, rt, g_tp_adv, cfg, peer_mac,
                   conn->route_ip, conn->route_port, peer_sid, now);
   else if (rt && conn->route_port != 0 && !tp_ip_is_zero (conn->route_ip))
-    rt_ep_upd (rt, peer_lla, conn->route_ip, conn->route_port, TP_MASK_TCP,
+    rt_ep_upd (rt, peer_mac, conn->route_ip, conn->route_port, TP_MASK_TCP,
                now);
   if (!tp_conn_slot_live (tp, slot_idx, conn)
       || tp_conn_by_fd (tp, fd) != conn)
     return false;
-  memcpy (conn->peer_lla, peer_lla, 16);
+  memcpy (conn->peer_mac, peer_mac, 6);
   if (conn->inbound && !tp_salt_rp_commit (conn->wire_salt, now))
     {
       tp_conn_close (tp, epfd, conn);
@@ -1960,7 +1970,7 @@ tp_conn_auth_finish (TpRt *tp, int epfd, TpConn *conn, Rt *rt,
       return false;
     }
   tp_conn_route_sync (conn, rt);
-  tp_conn_dedup_peer (tp, epfd, cfg->addr, peer_lla);
+  tp_conn_dedup_peer (tp, epfd, cfg->mac, peer_mac);
   if (!tp_conn_slot_live (tp, slot_idx, conn))
     return false;
   if ((conn->tx_hi.len > 0 || conn->tx_lo.len > 0)
@@ -2007,7 +2017,7 @@ tp_conn_auth (TpRt *tp, int epfd, TpConn *conn, Rt *rt, const Cfg *cfg,
         return TP_AUTH_FAIL;
       pt = (uint8_t *)frame + PKT_CH_SZ;
       pt_len = pl_sz;
-      if (!ibs_verify (g_tp_cry->ibs_mpk, pt + 16, 16, pt, pl_sz,
+      if (!ibs_verify (g_tp_cry->ibs_mpk, pt + 16, 6, pt, pl_sz,
                        frame + PKT_CH_SZ + pl_sz))
         return TP_AUTH_FAIL;
       size_t base = (hdr.pkt_type == PT_PING) ? PING_PL_SZ : PONG_PL_SZ;
@@ -2024,14 +2034,14 @@ tp_conn_auth (TpRt *tp, int epfd, TpConn *conn, Rt *rt, const Cfg *cfg,
       wire_kx = pt + base;
       sess_kx = pt + base + TP_KX_PUB_SZ;
     }
-  uint8_t peer_lla[16] = { 0 };
+  uint8_t peer_mac[6] = { 0 };
   uint64_t peer_sid = 0;
   uint16_t peer_port = 0;
   uint64_t prb_tok = 0;
   if (hdr.pkt_type == PT_PING)
     {
       uint64_t req_ts = 0;
-      if (on_ping (pt, pt_len, &req_ts, &peer_sid, peer_lla, &peer_port,
+      if (on_ping (pt, pt_len, &req_ts, &peer_sid, peer_mac, &peer_port,
                    &prb_tok)
           != 0
           || prb_tok == 0 || pt_len < TP_PING_KX_PL_SZ
@@ -2039,10 +2049,10 @@ tp_conn_auth (TpRt *tp, int epfd, TpConn *conn, Rt *rt, const Cfg *cfg,
         return TP_AUTH_FAIL;
       memcpy (conn->wire_peer_pk, wire_kx, TP_KX_PUB_SZ);
       conn->wire_peer_kx_ready = true;
-      (void)cry_peer_rekey (g_tp_cry, cfg->addr, peer_lla, sess_kx);
+      (void)cry_peer_rekey (g_tp_cry, cfg->mac, peer_mac, sess_kx);
       uint8_t pong_buf[UDP_PL_MAX];
       size_t pong_len = 0;
-      tp_pong_bld (g_tp_cry, cfg->addr, cfg->port, req_ts, g_tp_sid,
+      tp_pong_bld (g_tp_cry, cfg->mac, cfg->port, req_ts, g_tp_sid,
                    wall_ts (), prb_tok, conn->wire_kx_pk, pong_buf, &pong_len);
       if (!tp_conn_tx_frame_ex (tp, epfd, conn, pong_buf, pong_len, true,
                                 true))
@@ -2052,7 +2062,7 @@ tp_conn_auth (TpRt *tp, int epfd, TpConn *conn, Rt *rt, const Cfg *cfg,
     {
       uint64_t req_ts = 0;
       uint64_t peer_rx_ts = 0;
-      if (on_pong (pt, pt_len, &req_ts, &peer_sid, peer_lla, &peer_port,
+      if (on_pong (pt, pt_len, &req_ts, &peer_sid, peer_mac, &peer_port,
                    &peer_rx_ts, &prb_tok)
           != 0
           || prb_tok == 0 || prb_tok != conn->auth_tok
@@ -2060,14 +2070,14 @@ tp_conn_auth (TpRt *tp, int epfd, TpConn *conn, Rt *rt, const Cfg *cfg,
         return TP_AUTH_FAIL;
       memcpy (conn->wire_peer_pk, wire_kx, TP_KX_PUB_SZ);
       conn->wire_peer_kx_ready = true;
-      (void)cry_peer_rekey (g_tp_cry, cfg->addr, peer_lla, sess_kx);
+      (void)cry_peer_rekey (g_tp_cry, cfg->mac, peer_mac, sess_kx);
     }
   else
     {
       return TP_AUTH_FAIL;
     }
 
-  return tp_conn_auth_finish (tp, epfd, conn, rt, cfg, peer_lla, peer_sid,
+  return tp_conn_auth_finish (tp, epfd, conn, rt, cfg, peer_mac, peer_sid,
                               peer_port)
              ? TP_AUTH_OK
              : TP_AUTH_FAIL;
@@ -2108,7 +2118,7 @@ tp_probe_allow (const Rt *rt, const Cfg *cfg, const uint8_t ip[16],
         continue;
       if (memcmp (re->ep_ip, ip, 16) != 0 || re->ep_port != port)
         continue;
-      if (!IS_LLA_VAL (re->lla))
+      if (!MAC_IS_VAL (re->mac))
         return true;
     }
   return false;
@@ -2377,7 +2387,7 @@ tp_batch_end (void)
 
 static TpConn *
 tp_conn_open (const uint8_t ip[16], uint16_t port,
-              const uint8_t peer_lla[16], bool has_peer,
+              const uint8_t peer_mac[6], bool has_peer,
               uint32_t lane_hash, uint64_t now)
 {
   int fd = socket (AF_INET6, SOCK_STREAM | SOCK_NONBLOCK | SOCK_CLOEXEC, 0);
@@ -2409,7 +2419,7 @@ tp_conn_open (const uint8_t ip[16], uint16_t port,
   conn->route_port = port;
   conn->lane_hash = lane_hash;
   if (has_peer)
-    memcpy (conn->peer_lla, peer_lla, 16);
+    memcpy (conn->peer_mac, peer_mac, 6);
   int rc = connect (fd, (struct sockaddr *)&sa, sizeof (sa));
   if (rc == 0)
     {
@@ -2463,34 +2473,34 @@ tp_send_kind (Udp *udp, const Rt *rt, const Cfg *cfg, const uint8_t ip[16],
     }
 
   tp_lock (g_tp_rt);
-  uint8_t peer_lla[16] = { 0 };
-  bool has_peer = rt_ep_peer_lla (rt, ip, port, peer_lla);
+  uint8_t peer_mac[6] = { 0 };
+  bool has_peer = rt_ep_peer_mac (rt, ip, port, peer_mac);
   uint64_t now = sys_ts ();
   flow_hash = hi ? 0 : tp_flow_hash_norm (flow_hash);
   TpConn *conn = flow_hash != 0
-                   ? tp_flow_idx_lookup (g_tp_rt, ip, port, peer_lla,
+                   ? tp_flow_idx_lookup (g_tp_rt, ip, port, peer_mac,
                                          has_peer, flow_hash, now)
-                   : tp_conn_hot_lookup (g_tp_rt, ip, port, peer_lla,
+                   : tp_conn_hot_lookup (g_tp_rt, ip, port, peer_mac,
                                          has_peer);
   if (!conn && flow_hash != 0)
     {
-      conn = tp_conn_flow_lookup (g_tp_rt, ip, port, peer_lla, has_peer,
+      conn = tp_conn_flow_lookup (g_tp_rt, ip, port, peer_mac, has_peer,
                                   flow_hash);
       if (conn)
-        (void)tp_flow_idx_note (g_tp_rt, ip, port, peer_lla, has_peer,
+        (void)tp_flow_idx_note (g_tp_rt, ip, port, peer_mac, has_peer,
                                 flow_hash, conn, now);
     }
   if (!conn && flow_hash != 0)
     {
-      conn = tp_conn_lane_pick (g_tp_rt, ip, port, peer_lla, has_peer);
+      conn = tp_conn_lane_pick (g_tp_rt, ip, port, peer_mac, has_peer);
       if (conn)
-        (void)tp_flow_idx_note (g_tp_rt, ip, port, peer_lla, has_peer,
+        (void)tp_flow_idx_note (g_tp_rt, ip, port, peer_mac, has_peer,
                                 flow_hash, conn, now);
     }
   if (flow_hash == 0)
     {
       if (!conn && has_peer)
-        conn = tp_conn_by_peer (g_tp_rt, peer_lla);
+        conn = tp_conn_by_peer (g_tp_rt, peer_mac);
       if (!conn)
         conn = tp_conn_by_ep (g_tp_rt, ip, port);
     }
@@ -2509,7 +2519,7 @@ tp_send_kind (Udp *udp, const Rt *rt, const Cfg *cfg, const uint8_t ip[16],
       return true;
     }
 
-  TpConn *n_conn = tp_conn_open (ip, port, peer_lla, has_peer, flow_hash,
+  TpConn *n_conn = tp_conn_open (ip, port, peer_mac, has_peer, flow_hash,
                                  now);
   if (!n_conn)
     {
@@ -2518,7 +2528,7 @@ tp_send_kind (Udp *udp, const Rt *rt, const Cfg *cfg, const uint8_t ip[16],
       return false;
     }
   if (flow_hash != 0)
-    (void)tp_flow_idx_note (g_tp_rt, ip, port, peer_lla, has_peer, flow_hash,
+    (void)tp_flow_idx_note (g_tp_rt, ip, port, peer_mac, has_peer, flow_hash,
                             n_conn, now);
   if (!tp_conn_tx_frame (g_tp_rt, g_tp_epfd, n_conn, data, len, hi))
     {
@@ -2573,11 +2583,11 @@ tp_probe (const Rt *rt, const Cfg *cfg, const uint8_t ip[16], uint16_t port)
     return false;
 
   tp_lock (g_tp_rt);
-  uint8_t peer_lla[16] = { 0 };
-  bool has_peer = rt_ep_peer_lla (rt, ip, port, peer_lla);
-  TpConn *conn = tp_conn_hot_lookup (g_tp_rt, ip, port, peer_lla, has_peer);
+  uint8_t peer_mac[6] = { 0 };
+  bool has_peer = rt_ep_peer_mac (rt, ip, port, peer_mac);
+  TpConn *conn = tp_conn_hot_lookup (g_tp_rt, ip, port, peer_mac, has_peer);
   if (!conn && has_peer)
-    conn = tp_conn_by_peer (g_tp_rt, peer_lla);
+    conn = tp_conn_by_peer (g_tp_rt, peer_mac);
   if (!conn)
     conn = tp_conn_by_ep (g_tp_rt, ip, port);
   if (conn)
@@ -2598,7 +2608,7 @@ tp_probe (const Rt *rt, const Cfg *cfg, const uint8_t ip[16], uint16_t port)
       return ok;
     }
 
-  TpConn *n_conn = tp_conn_open (ip, port, peer_lla, has_peer, 0, sys_ts ());
+  TpConn *n_conn = tp_conn_open (ip, port, peer_mac, has_peer, 0, sys_ts ());
   if (!n_conn)
     {
       tp_drop_note ();
@@ -2658,7 +2668,7 @@ tp_rt_tick (TpRt *tp, Rt *rt, const Cfg *cfg)
         {
           uint32_t rtt_ms = 0;
           if (tp_conn_rtt_ms_get (conn, &rtt_ms))
-            rt_rtt_upd (rt, conn->peer_lla, conn->route_ip, conn->route_port,
+            rt_rtt_upd (rt, conn->peer_mac, conn->route_ip, conn->route_port,
                         rtt_ms, 0, false, now, false);
         }
       if (conn->st == TP_ST_CONNECTING && now > conn->ts
@@ -2932,7 +2942,7 @@ tp_rt_conn_ready (TpRt *tp, int epfd, int fd, uint32_t events, Rt *rt,
         {
           src.is_tcp = true;
           src.tcp_fd = conn->fd;
-          memcpy (src.peer_lla, conn->peer_lla, 16);
+          memcpy (src.peer_mac, conn->peer_mac, 6);
           memcpy (src.route_ip, conn->route_ip, 16);
           src.route_port = conn->route_port;
           if (!tp_cb_rsv (tp, plain_len))

@@ -38,23 +38,26 @@ u32_wr (uint8_t *dst, uint32_t v)
   dst[3] = (uint8_t)v;
 }
 
-static uint32_t
-lla_id (const uint8_t lla[16])
+static uint64_t
+mac_id (const uint8_t mac[6])
 {
-  return u32_rd (lla + 12);
+  uint64_t v = 0;
+  for (int i = 0; i < 6; i++)
+    v = (v << 8) | mac[i];
+  return v;
 }
 
 static size_t
 ent_sz (const AdvEnt *e)
 {
-  return ADV_CORE_SZ + 1 + (size_t)e->path_len * 4;
+  return ADV_CORE_SZ + 1 + (size_t)e->path_len * 8;
 }
 
 static bool
 ent_eq (const AdvEnt *a, const AdvEnt *b)
 {
-  uint8_t ba[ADV_CORE_SZ + 1 + 4 * ADV_PATH_MAX];
-  uint8_t bb[ADV_CORE_SZ + 1 + 4 * ADV_PATH_MAX];
+  uint8_t ba[ADV_CORE_SZ + 1 + 8 * ADV_PATH_MAX];
+  uint8_t bb[ADV_CORE_SZ + 1 + 8 * ADV_PATH_MAX];
   size_t la = adv_ent_ser (ba, a);
   size_t lb = adv_ent_ser (bb, b);
   return la == lb && memcmp (ba, bb, la) == 0;
@@ -86,7 +89,7 @@ adv_send (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, const Re *peer,
   uint8_t hdr[PKT_CH_SZ];
   size_t out_len = 0;
   hdr_bld (pt_type, 0, 32, hdr);
-  pkt_enc_to (cry_ctx, peer->lla, hdr, pl, pl_len, s_buf, &out_len);
+  pkt_enc_to (cry_ctx, peer->mac, hdr, pl, pl_len, s_buf, &out_len);
   if (out_len == 0)
     return false;
   if (!tp_send_ctrl (udp, rt, cfg, peer->ep_ip, peer->ep_port, s_buf,
@@ -138,18 +141,18 @@ adv_free (Adv *a)
 }
 
 static AdvSes *
-ses_fnd (Adv *a, const uint8_t lla[16])
+ses_fnd (Adv *a, const uint8_t mac[6])
 {
   for (uint32_t i = 0; i < a->cnt; i++)
-    if (memcmp (a->ses[i].lla, lla, 16) == 0)
+    if (memcmp (a->ses[i].mac, mac, 6) == 0)
       return &a->ses[i];
   return NULL;
 }
 
 AdvSes *
-adv_ses_get (Adv *a, const uint8_t lla[16], uint64_t sid)
+adv_ses_get (Adv *a, const uint8_t mac[6], uint64_t sid)
 {
-  AdvSes *ses = ses_fnd (a, lla);
+  AdvSes *ses = ses_fnd (a, mac);
   if (ses)
     {
       if (sid != 0 && ses->sid != sid)
@@ -170,17 +173,17 @@ adv_ses_get (Adv *a, const uint8_t lla[16], uint64_t sid)
     }
   ses = &a->ses[a->cnt++];
   memset (ses, 0, sizeof (*ses));
-  memcpy (ses->lla, lla, 16);
+  memcpy (ses->mac, mac, 6);
   ses->sid = sid;
   return ses;
 }
 
 void
-adv_ses_drop (Adv *a, const uint8_t lla[16])
+adv_ses_drop (Adv *a, const uint8_t mac[6])
 {
   for (uint32_t i = 0; i < a->cnt; i++)
     {
-      if (memcmp (a->ses[i].lla, lla, 16) != 0)
+      if (memcmp (a->ses[i].mac, mac, 6) != 0)
         continue;
       ses_clr (&a->ses[i]);
       memmove (&a->ses[i], &a->ses[i + 1],
@@ -193,8 +196,8 @@ adv_ses_drop (Adv *a, const uint8_t lla[16])
 static bool
 ent_key_eq (const AdvEnt *a, const AdvEnt *b)
 {
-  return memcmp (a->lla, b->lla, 16) == 0
-         && memcmp (a->nhop_lla, b->nhop_lla, 16) == 0
+  return memcmp (a->mac, b->mac, 6) == 0
+         && memcmp (a->nhop_mac, b->nhop_mac, 6) == 0
          && memcmp (a->ep_ip, b->ep_ip, 16) == 0 && a->ep_port == b->ep_port;
 }
 
@@ -255,13 +258,13 @@ ses_apply_pend (AdvSes *ses)
 }
 
 int
-adv_on_ack (Adv *a, const uint8_t src_lla[16], const uint8_t *pt,
+adv_on_ack (Adv *a, const uint8_t src_mac[6], const uint8_t *pt,
             size_t pt_len, uint64_t now)
 {
   if (!pt || pt_len < 4)
     return -1;
   uint32_t seq = u32_rd (pt);
-  AdvSes *ses = ses_fnd (a, src_lla);
+  AdvSes *ses = ses_fnd (a, src_mac);
   if (!ses || ses->unack_seq == 0 || seq != ses->unack_seq)
     return -1;
   if (!ses->unack_retx && now > ses->unack_ts)
@@ -298,13 +301,13 @@ adv_on_ack (Adv *a, const uint8_t src_lla[16], const uint8_t *pt,
 }
 
 int
-adv_on_upd (Adv *a, const uint8_t src_lla[16], const uint8_t *pt,
+adv_on_upd (Adv *a, const uint8_t src_mac[6], const uint8_t *pt,
             size_t pt_len, uint32_t *ack_seq)
 {
   if (!pt || pt_len < 6)
     return -1;
   uint32_t seq = u32_rd (pt);
-  AdvSes *ses = ses_fnd (a, src_lla);
+  AdvSes *ses = ses_fnd (a, src_mac);
   if (ack_seq)
     *ack_seq = seq;
   if (seq == 0)
@@ -317,14 +320,14 @@ adv_on_upd (Adv *a, const uint8_t src_lla[16], const uint8_t *pt,
 }
 
 uint8_t *
-adv_ack_bld (Cry *s, uint32_t seq, const uint8_t dst_lla[16], uint8_t *buf,
+adv_ack_bld (Cry *s, uint32_t seq, const uint8_t dst_mac[6], uint8_t *buf,
              size_t *out_len)
 {
   uint8_t payload[4];
   u32_wr (payload, seq);
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_ADV_ACK, 0, 32, hdr);
-  return pkt_enc_to (s, dst_lla, hdr, payload, sizeof (payload), buf,
+  return pkt_enc_to (s, dst_mac, hdr, payload, sizeof (payload), buf,
                      out_len);
 }
 
@@ -340,7 +343,7 @@ adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
         continue;
       if (re->state != RT_ACT)
         continue;
-      if (memcmp (re->lla, cfg->addr, 16) == 0)
+      if (memcmp (re->mac, cfg->mac, 6) == 0)
         continue;
       if (re->ep_port == 0)
         continue;
@@ -349,13 +352,13 @@ adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
           bool adm_ok = false;
           Adm *adm_nc = (Adm *)adm;
           adm_lock (adm_nc);
-          AdmEnt *ae = adm_fnd (adm_nc, re->lla);
+          AdmEnt *ae = adm_fnd (adm_nc, re->mac);
           adm_ok = ae && (ae->st == ADM_ADMITTED || ae->st == ADM_SUSPECT);
           adm_unlock (adm_nc);
           if (!adm_ok)
             continue;
         }
-      AdvSes *ses = adv_ses_get (a, re->lla, re->sid);
+      AdvSes *ses = adv_ses_get (a, re->mac, re->sid);
       if (!ses)
         continue;
       if (rev_changed)
@@ -381,13 +384,13 @@ adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
       if (!ses->acc)
         continue;
       bool peer_no_dir = false;
-      (void)rt_src_no_dir_known (rt, re->lla, &peer_no_dir);
+      (void)rt_src_no_dir_known (rt, re->mac, &peer_no_dir);
       bool self_dir_ok = cfg->p2p && !peer_no_dir;
       AdvEnt *set = malloc ((size_t)(rt->cnt ? rt->cnt : 1)
                             * sizeof (AdvEnt));
       if (!set)
         continue;
-      uint32_t set_cnt = adv_set_bld (rt, cfg->addr, self_dir_ok,
+      uint32_t set_cnt = adv_set_bld (rt, cfg->mac, self_dir_ok,
                                       peer_no_dir, cfg->p2p, NULL, set,
                                       rt->cnt);
       uint16_t known = (re->mtu_lkg > 0) ? re->mtu_lkg : RT_MTU_MIN;
@@ -484,11 +487,11 @@ adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
         bool adm_ok = false;
         Adm *adm_nc = (Adm *)adm;
         adm_lock (adm_nc);
-        AdmEnt *ae = adm_fnd (adm_nc, a->ses[i].lla);
+        AdmEnt *ae = adm_fnd (adm_nc, a->ses[i].mac);
         adm_ok = ae && (ae->st == ADM_ADMITTED || ae->st == ADM_SUSPECT);
         adm_unlock (adm_nc);
         if (!adm_ok)
-          adv_ses_drop (a, a->ses[i].lla);
+          adv_ses_drop (a, a->ses[i].mac);
         else
           i++;
       }
@@ -524,20 +527,20 @@ u64_wr (uint8_t *dst, uint64_t v)
 size_t
 adv_ent_ser (uint8_t *dst, const AdvEnt *src)
 {
-  memcpy (dst, src->lla, 16);
-  memcpy (dst + 16, src->ep_ip, 16);
-  u16_wr (dst + 32, src->ep_port);
-  dst[34] = src->flags;
-  dst[35] = src->state;
-  u16_wr (dst + 36, src->mtu);
-  u32_wr (dst + 38, src->adv_m);
-  dst[42] = src->adv_loss;
-  memcpy (dst + 43, src->nhop_lla, 16);
-  u64_wr (dst + 59, src->ver);
-  dst[67] = src->path_len;
+  memcpy (dst, src->mac, 6);
+  memcpy (dst + 6, src->ep_ip, 16);
+  u16_wr (dst + 22, src->ep_port);
+  dst[24] = src->flags;
+  dst[25] = src->state;
+  u16_wr (dst + 26, src->mtu);
+  u32_wr (dst + 28, src->adv_m);
+  dst[32] = src->adv_loss;
+  memcpy (dst + 33, src->nhop_mac, 6);
+  u64_wr (dst + 39, src->ver);
+  dst[47] = src->path_len;
   for (uint8_t i = 0; i < src->path_len; i++)
-    u32_wr (dst + 68 + (size_t)i * 4, src->path[i]);
-  return ADV_CORE_SZ + 1 + (size_t)src->path_len * 4;
+    u64_wr (dst + 48 + (size_t)i * 8, src->path[i]);
+  return ADV_CORE_SZ + 1 + (size_t)src->path_len * 8;
 }
 
 int
@@ -545,36 +548,36 @@ adv_ent_des (AdvEnt *dst, const uint8_t *src, size_t avail)
 {
   if (avail < ADV_CORE_SZ + 1)
     return -1;
-  memcpy (dst->lla, src, 16);
-  memcpy (dst->ep_ip, src + 16, 16);
-  dst->ep_port = u16_rd (src + 32);
-  dst->flags = src[34];
-  dst->state = src[35];
-  dst->mtu = u16_rd (src + 36);
-  dst->adv_m = u32_rd (src + 38);
-  dst->adv_loss = src[42];
-  memcpy (dst->nhop_lla, src + 43, 16);
-  dst->ver = u64_rd (src + 59);
-  dst->path_len = src[67];
+  memcpy (dst->mac, src, 6);
+  memcpy (dst->ep_ip, src + 6, 16);
+  dst->ep_port = u16_rd (src + 22);
+  dst->flags = src[24];
+  dst->state = src[25];
+  dst->mtu = u16_rd (src + 26);
+  dst->adv_m = u32_rd (src + 28);
+  dst->adv_loss = src[32];
+  memcpy (dst->nhop_mac, src + 33, 6);
+  dst->ver = u64_rd (src + 39);
+  dst->path_len = src[47];
   if (dst->path_len > ADV_PATH_MAX)
     return -1;
-  size_t need = ADV_CORE_SZ + 1 + (size_t)dst->path_len * 4;
+  size_t need = ADV_CORE_SZ + 1 + (size_t)dst->path_len * 8;
   if (avail < need)
     return -1;
   for (uint8_t i = 0; i < dst->path_len; i++)
-    dst->path[i] = u32_rd (src + 68 + (size_t)i * 4);
+    dst->path[i] = u64_rd (src + 48 + (size_t)i * 8);
   return (int)need;
 }
 
 
 static bool
-p_is_me (const Rt *rt, const uint8_t our_lla[16], const uint8_t ip[16],
+p_is_me (const Rt *rt, const uint8_t our_mac[6], const uint8_t ip[16],
          uint16_t port)
 {
   for (uint32_t re_idx = 0; re_idx < rt->cnt; re_idx++)
     {
       const Re *re = &rt->re_arr[re_idx];
-      if (memcmp (re->lla, our_lla, 16) != 0)
+      if (memcmp (re->mac, our_mac, 6) != 0)
         continue;
       if (re->r2d != 0)
         continue;
@@ -601,10 +604,10 @@ has_mapped_ep (const uint8_t *pt, size_t pt_len, size_t act_cnt,
       if (consumed < 0)
         return false;
       rd_off += (size_t)consumed;
-      static const uint8_t z_lla[16] = { 0 };
-      if (memcmp (ent.lla, z_lla, 16) == 0)
+      static const uint8_t z_mac[6] = { 0 };
+      if (memcmp (ent.mac, z_mac, 6) == 0)
         continue;
-      if (!IS_LLA_VAL (ent.lla))
+      if (!MAC_IS_VAL (ent.mac))
         continue;
       if (memcmp (ent.ep_ip, ip, 16) != 0 || ent.ep_port != port)
         continue;
@@ -614,30 +617,30 @@ has_mapped_ep (const uint8_t *pt, size_t pt_len, size_t act_cnt,
 }
 
 static bool
-self_ep_exp_ok (const Re *re, const uint8_t our_lla[16])
+self_ep_exp_ok (const Re *re, const uint8_t our_mac[6])
 {
-  if (!re || !our_lla)
+  if (!re || !our_mac)
     return false;
   if (re->state != RT_ACT)
     return false;
-  if (memcmp (re->lla, our_lla, 16) != 0)
+  if (memcmp (re->mac, our_mac, 6) != 0)
     return true;
   return re->rx_ts != 0;
 }
 
 static bool
-ent_exp_ok (const Re *re, const uint8_t our_lla[16])
+ent_exp_ok (const Re *re, const uint8_t our_mac[6])
 {
   static const uint8_t z[16] = { 0 };
   bool is_z = false;
-  if (!re || !our_lla)
+  if (!re || !our_mac)
     return false;
   if (bogon_ip_match (re->ep_ip))
     return false;
-  is_z = (memcmp (re->lla, z, 16) == 0);
-  if (!is_z && !IS_LLA_VAL (re->lla))
+  is_z = (memcmp (re->mac, z, 6) == 0);
+  if (!is_z && !MAC_IS_VAL (re->mac))
     return false;
-  return self_ep_exp_ok (re, our_lla);
+  return self_ep_exp_ok (re, our_mac);
 }
 
 static void
@@ -648,7 +651,7 @@ ent_strip_dir (AdvEnt *ent)
   memset (ent->ep_ip, 0, 16);
   ent->ep_port = 0;
   ent->mtu = 0;
-  memset (ent->nhop_lla, 0, 16);
+  memset (ent->nhop_mac, 0, 6);
   ent->flags &= (uint8_t)~ADV_F_SEL_DIR;
 }
 
@@ -662,20 +665,20 @@ ent_mask_no_dir (AdvEnt *ent)
 }
 
 static bool
-ent_bld (Rt *rt, const Re *re, const uint8_t our_lla[16],
+ent_bld (Rt *rt, const Re *re, const uint8_t our_mac[6],
              bool self_dir_ok, bool dst_no_dir, AdvEnt *out)
 {
   static const uint8_t z[16] = { 0 };
-  bool is_z = (memcmp (re->lla, z, 16) == 0);
-  memcpy (out->lla, re->lla, 16);
+  bool is_z = (memcmp (re->mac, z, 6) == 0);
+  memcpy (out->mac, re->mac, 6);
   memcpy (out->ep_ip, re->ep_ip, 16);
   out->ep_port = re->ep_port;
   bool no_dir = false;
-  if (!is_z && memcmp (re->lla, our_lla, 16) == 0)
+  if (!is_z && memcmp (re->mac, our_mac, 6) == 0)
     no_dir = !self_dir_ok;
   else if (!is_z)
-    no_dir = rt_src_no_dir (rt, re->lla);
-  bool is_self_ent = !is_z && memcmp (re->lla, our_lla, 16) == 0;
+    no_dir = rt_src_no_dir (rt, re->mac);
+  bool is_self_ent = !is_z && memcmp (re->mac, our_mac, 6) == 0;
   out->flags
       = (!no_dir && (is_self_ent || rt_dir_is_sel (rt, re)))
             ? ADV_F_SEL_DIR
@@ -699,7 +702,7 @@ ent_bld (Rt *rt, const Re *re, const uint8_t our_lla[16],
           const Re *nh = &rt->re_arr[j];
           if (nh->r2d != 0)
             continue;
-          if (memcmp (nh->lla, re->nhop_lla, 16) != 0)
+          if (memcmp (nh->mac, re->nhop_mac, 6) != 0)
             continue;
           if (nh->state != RT_ACT)
             continue;
@@ -722,12 +725,12 @@ ent_bld (Rt *rt, const Re *re, const uint8_t our_lla[16],
     uint32_t loss_pct = 0;
     out->adv_loss = rt_loss_pct_get (re, &loss_pct) ? (uint8_t)loss_pct : 0;
   }
-  if (memcmp (re->lla, our_lla, 16) == 0)
+  if (memcmp (re->mac, our_mac, 6) == 0)
     out->adv_m = RT_F_INF;
-  memcpy (out->nhop_lla, re->nhop_lla, 16);
+  memcpy (out->nhop_mac, re->nhop_mac, 6);
   out->ver = re->ver;
-  uint32_t self_id = lla_id (our_lla);
-  if (memcmp (re->lla, our_lla, 16) == 0)
+  uint64_t self_id = mac_id (our_mac);
+  if (memcmp (re->mac, our_mac, 6) == 0)
     {
       out->path_len = 1;
       out->path[0] = self_id;
@@ -736,21 +739,21 @@ ent_bld (Rt *rt, const Re *re, const uint8_t our_lla[16],
     {
       out->path_len = 2;
       out->path[0] = self_id;
-      out->path[1] = lla_id (re->lla);
+      out->path[1] = mac_id (re->mac);
     }
   else
     {
-      if (memcmp (re->nhop_lla, re->lla, 16) == 0)
+      if (memcmp (re->nhop_mac, re->mac, 6) == 0)
         return false;
       if (re->path_len == 0 || re->path_len >= ADV_PATH_MAX)
         return false;
       out->path_len = (uint8_t)(re->path_len + 1);
       out->path[0] = self_id;
-      memcpy (out->path + 1, re->path, (size_t)re->path_len * 4);
+      memcpy (out->path + 1, re->path, (size_t)re->path_len * 8);
     }
   if (no_dir)
     ent_mask_no_dir (out);
-  else if (dst_no_dir && memcmp (re->lla, our_lla, 16) != 0)
+  else if (dst_no_dir && memcmp (re->mac, our_mac, 6) != 0)
     ent_strip_dir (out);
   else if (!dir_hint_ok)
     ent_strip_dir (out);
@@ -763,8 +766,8 @@ ent_bld (Rt *rt, const Re *re, const uint8_t our_lla[16],
 }
 
 uint32_t
-adv_set_bld (Rt *rt, const uint8_t our_lla[16], bool self_dir_ok,
-             bool dst_no_dir, bool is_p2p, const uint8_t tgt_lla[16],
+adv_set_bld (Rt *rt, const uint8_t our_mac[6], bool self_dir_ok,
+             bool dst_no_dir, bool is_p2p, const uint8_t tgt_mac[6],
              AdvEnt *out, uint32_t max_cnt)
 {
   uint32_t n = 0;
@@ -773,13 +776,13 @@ adv_set_bld (Rt *rt, const uint8_t our_lla[16], bool self_dir_ok,
   for (int re_idx = 0; re_idx < (int)rt->cnt && n < max_cnt; re_idx++)
     {
       const Re *re = &rt->re_arr[re_idx];
-      if (tgt_lla && memcmp (re->lla, tgt_lla, 16) != 0)
+      if (tgt_mac && memcmp (re->mac, tgt_mac, 6) != 0)
         continue;
-      if (!ent_exp_ok (re, our_lla))
+      if (!ent_exp_ok (re, our_mac))
         continue;
-      if (memcmp (re->lla, our_lla, 16) != 0)
+      if (memcmp (re->mac, our_mac, 6) != 0)
         {
-          RtDec dec = rt_sel (rt, re->lla, is_p2p);
+          RtDec dec = rt_sel (rt, re->mac, is_p2p);
           bool is_sel = false;
           if (dec.type == RT_DIR && re->r2d == 0
               && memcmp (re->ep_ip, dec.dir.ip, 16) == 0
@@ -788,13 +791,13 @@ adv_set_bld (Rt *rt, const uint8_t our_lla[16], bool self_dir_ok,
           if (dec.type == RT_REL && re->r2d > 0
               && memcmp (re->ep_ip, dec.rel.relay_ip, 16) == 0
               && re->ep_port == dec.rel.relay_port
-              && memcmp (re->nhop_lla, dec.rel.relay_lla, 16) == 0)
+              && memcmp (re->nhop_mac, dec.rel.relay_mac, 6) == 0)
             is_sel = true;
           if (!is_sel && re->r2d != 0)
             continue;
         }
       memset (&out[n], 0, sizeof (AdvEnt));
-      if (!ent_bld (rt, re, our_lla, self_dir_ok, dst_no_dir, &out[n]))
+      if (!ent_bld (rt, re, our_mac, self_dir_ok, dst_no_dir, &out[n]))
         continue;
       n++;
     }
@@ -803,7 +806,7 @@ adv_set_bld (Rt *rt, const uint8_t our_lla[16], bool self_dir_ok,
 
 static bool
 set_has_sel_dir (const uint8_t *pt, size_t pt_len, uint16_t cnt,
-                 const uint8_t lla[16])
+                 const uint8_t mac[6])
 {
   size_t off = 2;
   for (uint16_t i = 0; i < cnt; i++)
@@ -814,7 +817,7 @@ set_has_sel_dir (const uint8_t *pt, size_t pt_len, uint16_t cnt,
         return false;
       off += (size_t)sc;
       if ((se.flags & ADV_F_SEL_DIR) != 0
-          && memcmp (se.lla, lla, 16) == 0)
+          && memcmp (se.mac, mac, 6) == 0)
         return true;
     }
   return false;
@@ -822,8 +825,8 @@ set_has_sel_dir (const uint8_t *pt, size_t pt_len, uint16_t cnt,
 
 int
 adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
-        uint16_t src_port, const uint8_t src_lla_hint[16],
-        const uint8_t our_lla[16], Rt *rt, PPool *pool, bool allow_dir_hint,
+        uint16_t src_port, const uint8_t src_mac_hint[6],
+        const uint8_t our_mac[6], Rt *rt, PPool *pool, bool allow_dir_hint,
         uint64_t sys_ts, bool *is_mod)
 {
   if (!pt || pt_len < 2)
@@ -831,16 +834,16 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
   uint16_t cnt = u16_rd (pt);
   uint32_t rt_c_old = rt->cnt;
   *is_mod = false;
-  uint8_t src_lla[16] = { 0 };
-  bool has_s_lla = false;
-  if (src_lla_hint && IS_LLA_VAL (src_lla_hint))
+  uint8_t src_mac[6] = { 0 };
+  bool has_s_mac = false;
+  if (src_mac_hint && MAC_IS_VAL (src_mac_hint))
     {
-      memcpy (src_lla, src_lla_hint, 16);
-      has_s_lla = true;
+      memcpy (src_mac, src_mac_hint, 6);
+      has_s_mac = true;
     }
   else
     {
-      has_s_lla = lla_inf_s (rt, src_ip, src_port, src_lla);
+      has_s_mac = mac_inf_s (rt, src_ip, src_port, src_mac);
     }
   bool saw_self_adv = false;
   bool saw_self_sel_dir = false;
@@ -853,9 +856,9 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
       if (consumed < 0)
         break;
       rd_off += (size_t)consumed;
-      static const uint8_t z_lla[16] = { 0 };
-      bool is_z = (memcmp (ent.lla, z_lla, 16) == 0);
-      if (!is_z && !IS_LLA_VAL (ent.lla))
+      static const uint8_t z_mac[6] = { 0 };
+      bool is_z = (memcmp (ent.mac, z_mac, 6) == 0);
+      if (!is_z && !MAC_IS_VAL (ent.mac))
         continue;
       if (is_z)
         {
@@ -864,14 +867,14 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
           if (has_mapped_ep (pt, pt_len, cnt, ent.ep_ip, ent.ep_port))
             continue;
           if (allow_dir_hint
-              && !p_is_me (rt, our_lla, ent.ep_ip, ent.ep_port))
+              && !p_is_me (rt, our_mac, ent.ep_ip, ent.ep_port))
             {
               uint8_t tp_mask = 0;
               if ((ent.flags & ADV_F_TP_UDP) != 0)
                 tp_mask |= TP_MASK_UDP;
               if ((ent.flags & ADV_F_TP_TCP) != 0)
                 tp_mask |= TP_MASK_TCP;
-              rt_ep_upd (rt, z_lla, ent.ep_ip, ent.ep_port, tp_mask,
+              rt_ep_upd (rt, z_mac, ent.ep_ip, ent.ep_port, tp_mask,
                          sys_ts);
               if (pool)
                 {
@@ -883,7 +886,7 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
       int32_t adv_m = ent.adv_m;
       uint16_t ent_mtu = ent.mtu;
       bool no_dir = (ent.flags & ADV_F_NO_DIR) != 0;
-      if (memcmp (ent.lla, our_lla, 16) == 0)
+      if (memcmp (ent.mac, our_mac, 6) == 0)
         {
           saw_self_adv = true;
           if ((ent.flags & ADV_F_SEL_DIR) != 0 && ent_mtu >= RT_MTU_MIN)
@@ -894,17 +897,17 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
           continue;
         }
       bool has_dir_hint
-          = !IS_LLA_VAL (ent.nhop_lla)
-            || memcmp (ent.nhop_lla, ent.lla, 16) == 0;
+          = !MAC_IS_VAL (ent.nhop_mac)
+            || memcmp (ent.nhop_mac, ent.mac, 6) == 0;
       bool has_udp_hint = (ent.flags & ADV_F_TP_UDP) != 0;
       if (ent.path_len == 0)
         continue;
-      if (ent.path[ent.path_len - 1] != lla_id (ent.lla))
+      if (ent.path[ent.path_len - 1] != mac_id (ent.mac))
         continue;
-      if (has_s_lla && ent.path[0] != lla_id (src_lla))
+      if (has_s_mac && ent.path[0] != mac_id (src_mac))
         continue;
       {
-        uint32_t own_id = lla_id (our_lla);
+        uint64_t own_id = mac_id (our_mac);
         bool has_own = false;
         for (uint8_t pi = 0; pi < ent.path_len; pi++)
           if (ent.path[pi] == own_id)
@@ -913,35 +916,35 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
           {
             Re dead_re;
             memset (&dead_re, 0, sizeof (dead_re));
-            memcpy (dead_re.lla, ent.lla, 16);
+            memcpy (dead_re.mac, ent.mac, 6);
             memcpy (dead_re.ep_ip, src_ip, 16);
             dead_re.ep_port = src_port;
             dead_re.r2d = 1;
             dead_re.state = RT_DED;
-            memcpy (dead_re.nhop_lla, src_lla, 16);
+            memcpy (dead_re.nhop_mac, src_mac, 6);
             rt_upd (rt, &dead_re, sys_ts);
             continue;
           }
       }
       bool is_s_owner
-          = has_s_lla && memcmp (src_lla, ent.lla, 16) == 0;
-      rt_src_upd_auth (rt, ent.lla, ent.ver, no_dir,
+          = has_s_mac && memcmp (src_mac, ent.mac, 6) == 0;
+      rt_src_upd_auth (rt, ent.mac, ent.ver, no_dir,
                        is_s_owner, sys_ts);
-      bool eff_no_dir = no_dir || (!is_s_owner && rt_src_no_dir (rt, ent.lla));
+      bool eff_no_dir = no_dir || (!is_s_owner && rt_src_no_dir (rt, ent.mac));
       bool is_s_self = (memcmp (ent.ep_ip, src_ip, 16) == 0
                         && ent.ep_port == src_port);
       bool cand_only = !is_s_owner && !is_s_self && has_dir_hint
                        && ent.path_len == 2
                        && (ent.flags & ADV_F_SEL_DIR) == 0;
       if (cand_only)
-        cand_only = set_has_sel_dir (pt, pt_len, cnt, ent.lla);
+        cand_only = set_has_sel_dir (pt, pt_len, cnt, ent.mac);
       if (eff_no_dir && !is_s_self)
-        rt_dir_hint_prune (rt, ent.lla);
-      if (!is_s_self && !is_s_owner && has_s_lla && !cand_only)
+        rt_dir_hint_prune (rt, ent.mac);
+      if (!is_s_self && !is_s_owner && has_s_mac && !cand_only)
         {
           Re rel_re;
           memset (&rel_re, 0, sizeof (rel_re));
-          memcpy (rel_re.lla, ent.lla, 16);
+          memcpy (rel_re.mac, ent.mac, 6);
           memcpy (rel_re.ep_ip, src_ip, 16);
           rel_re.ep_port = src_port;
           rel_re.ver = ent.ver;
@@ -962,7 +965,7 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
             rel_re.tp_mask |= TP_MASK_UDP;
           if ((ent.flags & ADV_F_TP_TCP) != 0)
             rel_re.tp_mask |= TP_MASK_TCP;
-          memcpy (rel_re.nhop_lla, src_lla, 16);
+          memcpy (rel_re.nhop_mac, src_mac, 6);
           rt_upd (rt, &rel_re, sys_ts);
         }
       bool import_dir_hint
@@ -973,11 +976,11 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
         {
           if (bogon_ip_match (ent.ep_ip))
             continue;
-          if (p_is_me (rt, our_lla, ent.ep_ip, ent.ep_port))
+          if (p_is_me (rt, our_mac, ent.ep_ip, ent.ep_port))
             continue;
           Re dir_re;
           memset (&dir_re, 0, sizeof (dir_re));
-          memcpy (dir_re.lla, ent.lla, 16);
+          memcpy (dir_re.mac, ent.mac, 6);
           memcpy (dir_re.ep_ip, ent.ep_ip, 16);
           dir_re.ep_port = ent.ep_port;
           dir_re.ver = ent.ver;
@@ -992,22 +995,22 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
             dir_re.tp_mask |= TP_MASK_UDP;
           if ((ent.flags & ADV_F_TP_TCP) != 0)
             dir_re.tp_mask |= TP_MASK_TCP;
-          if (IS_LLA_VAL (ent.nhop_lla))
-            memcpy (dir_re.nhop_lla, ent.nhop_lla, 16);
+          if (MAC_IS_VAL (ent.nhop_mac))
+            memcpy (dir_re.nhop_mac, ent.nhop_mac, 6);
           else
-            memcpy (dir_re.nhop_lla, ent.lla, 16);
+            memcpy (dir_re.nhop_mac, ent.mac, 6);
           rt_upd (rt, &dir_re, sys_ts);
-          rt_dir_adv_note (rt, ent.lla, ent.ep_ip, ent.ep_port, sys_ts);
+          rt_dir_adv_note (rt, ent.mac, ent.ep_ip, ent.ep_port, sys_ts);
           if (pool
-              && !p_is_me (rt, our_lla, ent.ep_ip, ent.ep_port))
+              && !p_is_me (rt, our_mac, ent.ep_ip, ent.ep_port))
             {
               pp_add (pool, ent.ep_ip, ent.ep_port, sys_ts, false);
             }
         }
     }
-  if (has_s_lla && saw_self_adv)
+  if (has_s_mac && saw_self_adv)
     {
-      rt_peer_rev_mtu_set (rt, src_lla, saw_self_sel_dir ? self_sel_dir_mtu : 0);
+      rt_peer_rev_mtu_set (rt, src_mac, saw_self_sel_dir ? self_sel_dir_mtu : 0);
     }
   if (rt->cnt != rt_c_old || rt->adv_dirty)
     *is_mod = true;

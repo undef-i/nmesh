@@ -827,12 +827,12 @@ keygen_master (void)
 }
 
 static int
-keygen_extract (const char *path, const char *addr_str)
+keygen_extract (const char *path, const char *mac_str)
 {
-  uint8_t id[16];
-  if (str_to_v6 (addr_str, id) != 0)
+  uint8_t id[6];
+  if (str_to_mac (mac_str, id) != 0)
     {
-      fprintf (stderr, "main: invalid address: %s\n", addr_str);
+      fprintf (stderr, "main: invalid mac: %s\n", mac_str);
       return 1;
     }
   FILE *fp = fopen (path, "r");
@@ -867,7 +867,7 @@ keygen_extract (const char *path, const char *addr_str)
       return 1;
     }
   uint8_t sk[IBS_SK_SZ];
-  if (!ibs_extract (msk, id, 16, sk))
+  if (!ibs_extract (msk, id, 6, sk))
     {
       fprintf (stderr, "main: keygen extract failed\n");
       return 1;
@@ -892,7 +892,7 @@ keygen_run (int argc, char **argv)
     return keygen_extract (argv[3], argv[4]);
   fprintf (stderr,
            "main: usage: %s keygen master, or %s keygen extract "
-           "<master file> <address>\n",
+           "<master file> <mac>\n",
            argv[0], argv[0]);
   return 1;
 }

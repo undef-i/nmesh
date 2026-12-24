@@ -61,20 +61,20 @@ adm_ep_static (Rt *rt, const uint8_t ip[16], uint16_t port)
 }
 
 AdmEnt *
-adm_fnd (Adm *a, const uint8_t lla[16])
+adm_fnd (Adm *a, const uint8_t mac[6])
 {
-  if (!a || !lla)
+  if (!a || !mac)
     return NULL;
   for (uint32_t i = 0; i < a->cnt; i++)
-    if (memcmp (a->arr[i].lla, lla, 16) == 0)
+    if (memcmp (a->arr[i].mac, mac, 6) == 0)
       return &a->arr[i];
   return NULL;
 }
 
 AdmEnt *
-adm_get (Adm *a, const Cfg *cfg, const uint8_t lla[16])
+adm_get (Adm *a, const Cfg *cfg, const uint8_t mac[6])
 {
-  AdmEnt *e = adm_fnd (a, lla);
+  AdmEnt *e = adm_fnd (a, mac);
   if (e)
     return e;
   if (a->cnt == a->cap)
@@ -88,7 +88,7 @@ adm_get (Adm *a, const Cfg *cfg, const uint8_t lla[16])
     }
   e = &a->arr[a->cnt++];
   memset (e, 0, sizeof (*e));
-  memcpy (e->lla, lla, 16);
+  memcpy (e->mac, mac, 6);
   e->st = ADM_UNKNOWN;
   e->chal_buck = 0;
   if (cfg)
@@ -119,7 +119,7 @@ adm_pub (Rt *rt, AdmEnt *e, uint8_t tp_mask, uint64_t ts)
 {
   if (!rt || !e || !e->ep_ok)
     return;
-  rt_ep_upd (rt, e->lla, e->ep_ip, e->ep_port, tp_mask, ts);
+  rt_ep_upd (rt, e->mac, e->ep_ip, e->ep_port, tp_mask, ts);
 }
 
 static void
@@ -138,11 +138,11 @@ adm_restart (Adm *a, Cry *cry, Rt *rt, Adv *adv, AdmEnt *e, uint64_t new_sid,
   e->chal_ok = false;
   e->ckie_in_ok = false;
   if (cry)
-    cry_peer_drop (cry, e->lla);
+    cry_peer_drop (cry, e->mac);
   if (rt)
-    rt_adm_sess (rt, e->lla, new_sid, ts);
+    rt_adm_sess (rt, e->mac, new_sid, ts);
   if (adv)
-    adv_ses_drop (adv, e->lla);
+    adv_ses_drop (adv, e->mac);
   e->sid = new_sid;
   e->sid_ok = true;
   e->ts_adm = 0;
@@ -171,7 +171,7 @@ adm_admit (Adm *a, Cry *cry, Rt *rt, const Cfg *cfg, AdmEnt *e,
     }
   if (kx && !from_tcp && cry)
     {
-      if (cry_peer_rekey (cry, cfg->addr, e->lla, kx))
+      if (cry_peer_rekey (cry, cfg->mac, e->mac, kx))
         e->kx_cur = true;
     }
   e->chal_ok = false;
@@ -192,7 +192,7 @@ adm_chal_issue (Adm *a, Cry *cry, AdmEnt *e, const uint8_t ip[16],
       if (e->chal_ok && e->chal_buck == bucket)
         {
           out->res = ADJ_CHAL;
-          ibs_ckie_calc (cry->ibs_ckie_key, e->lla, ip, port, bucket,
+          ibs_ckie_calc (cry->ibs_ckie_key, e->mac, ip, port, bucket,
                          out->ckie_pl);
           return;
         }
@@ -203,7 +203,7 @@ adm_chal_issue (Adm *a, Cry *cry, AdmEnt *e, const uint8_t ip[16],
   else
     a->chal_oth++;
   out->res = ADJ_CHAL;
-  ibs_ckie_calc (cry->ibs_ckie_key, e ? e->lla : out->lla, ip, port, bucket,
+  ibs_ckie_calc (cry->ibs_ckie_key, e ? e->mac : out->mac, ip, port, bucket,
                  out->ckie_pl);
 }
 
@@ -217,11 +217,11 @@ adm_seed_i (Adm *a, Rt *rt, const Cfg *cfg, PPool *pool)
       Re *re = &rt->re_arr[i];
       if (re->r2d != 0 || re->ep_port == 0)
         continue;
-      if (memcmp (re->lla, cfg->addr, 16) == 0)
+      if (memcmp (re->mac, cfg->mac, 6) == 0)
         continue;
-      if (!IS_LLA_VAL (re->lla))
+      if (!MAC_IS_VAL (re->mac))
         continue;
-      AdmEnt *e = adm_get (a, cfg, re->lla);
+      AdmEnt *e = adm_get (a, cfg, re->mac);
       if (!e)
         continue;
       e->is_static = e->is_static || re->is_static;
@@ -259,12 +259,12 @@ adm_seed (Adm *a, Rt *rt, const Cfg *cfg, PPool *pool)
 }
 
 static void
-adm_evidence_i (Adm *a, const Cfg *cfg, const uint8_t lla[16],
+adm_evidence_i (Adm *a, const Cfg *cfg, const uint8_t mac[6],
                 const uint8_t ip[16], uint16_t port)
 {
-  if (!a || !lla || !IS_LLA_VAL (lla) || port == 0)
+  if (!a || !mac || !MAC_IS_VAL (mac) || port == 0)
     return;
-  AdmEnt *e = adm_get (a, cfg, lla);
+  AdmEnt *e = adm_get (a, cfg, mac);
   if (!e)
     return;
   if (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT)
@@ -277,11 +277,11 @@ adm_evidence_i (Adm *a, const Cfg *cfg, const uint8_t lla[16],
 }
 
 void
-adm_evidence (Adm *a, const Cfg *cfg, const uint8_t lla[16],
+adm_evidence (Adm *a, const Cfg *cfg, const uint8_t mac[6],
               const uint8_t ip[16], uint16_t port)
 {
   adm_lock (a);
-  adm_evidence_i (a, cfg, lla, ip, port);
+  adm_evidence_i (a, cfg, mac, ip, port);
   adm_unlock (a);
 }
 
@@ -338,10 +338,10 @@ adm_on_ckie (Adm *a, const uint8_t src_ip[16], uint16_t src_port,
 
 static void
 adm_tcp_auth_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
-                const uint8_t lla[16], const uint8_t ip[16], uint16_t port,
+                const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
                 uint64_t sid, uint64_t ts)
 {
-  AdmEnt *e = adm_get (a, cfg, lla);
+  AdmEnt *e = adm_get (a, cfg, mac);
   if (!e)
     return;
   e->tp_tcp = true;
@@ -354,27 +354,27 @@ adm_tcp_auth_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
 
 void
 adm_tcp_auth (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
-              const uint8_t lla[16], const uint8_t ip[16], uint16_t port,
+              const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
               uint64_t sid, uint64_t ts)
 {
   adm_lock (a);
-  adm_tcp_auth_i (a, cry, rt, adv, cfg, lla, ip, port, sid, ts);
+  adm_tcp_auth_i (a, cry, rt, adv, cfg, mac, ip, port, sid, ts);
   adm_unlock (a);
 }
 
 static void
-adm_tcp_close_i (Adm *a, const uint8_t lla[16])
+adm_tcp_close_i (Adm *a, const uint8_t mac[6])
 {
-  AdmEnt *e = adm_fnd (a, lla);
+  AdmEnt *e = adm_fnd (a, mac);
   if (e)
     e->tp_tcp = false;
 }
 
 void
-adm_tcp_close (Adm *a, const uint8_t lla[16])
+adm_tcp_close (Adm *a, const uint8_t mac[6])
 {
   adm_lock (a);
-  adm_tcp_close_i (a, lla);
+  adm_tcp_close_i (a, mac);
   adm_unlock (a);
 }
 
@@ -389,21 +389,21 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
   out->res = ADJ_DROP;
   bool is_ping = (pt_type == PT_PING);
   uint64_t req_ts = 0, peer_sid = 0, peer_rx = 0, tok = 0;
-  uint8_t claimed[16];
+  uint8_t claimed[6];
   int prc;
   if (is_ping)
     prc = on_ping (pl, pl_sz, &req_ts, &peer_sid, claimed, NULL, &tok);
   else
     prc = on_pong (pl, pl_sz, &req_ts, &peer_sid, claimed, NULL, &peer_rx,
                    &tok);
-  if (prc != 0 || !IS_LLA_VAL (claimed)
-      || memcmp (claimed, cfg->addr, 16) == 0)
+  if (prc != 0 || !MAC_IS_VAL (claimed)
+      || memcmp (claimed, cfg->mac, 6) == 0)
     {
       a->drop_oth++;
       return;
     }
-  memcpy (out->lla, claimed, 16);
-  out->has_lla = true;
+  memcpy (out->mac, claimed, 6);
+  out->has_mac = true;
   const uint8_t *kx = is_ping ? on_ping_kx (pl, pl_sz)
                               : on_pong_kx (pl, pl_sz);
   if (from_tcp)
@@ -459,7 +459,7 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
             for (uint32_t i = 0; i < rt->cnt && !are; i++)
               {
                 Re *re = &rt->re_arr[i];
-                if (re->r2d != 0 || memcmp (re->lla, z16, 16) != 0)
+                if (re->r2d != 0 || memcmp (re->mac, z16, 6) != 0)
                   continue;
                 if (re->ep_port != src_port
                     || memcmp (re->ep_ip, src_ip, 16) != 0)
@@ -486,7 +486,7 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
   if (need_vfy)
     {
       if (sig_st < 0)
-        sig_st = ibs_verify (cry->ibs_mpk, claimed, 16, pl, pl_sz, sig)
+        sig_st = ibs_verify (cry->ibs_mpk, claimed, 6, pl, pl_sz, sig)
                      ? 1
                      : 0;
       vfy = sig_st == 1;
@@ -516,7 +516,7 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
           for (uint32_t i = 0; i < rt->cnt && !anchor; i++)
             {
               Re *re = &rt->re_arr[i];
-              if (re->r2d != 0 || memcmp (re->lla, z16, 16) != 0)
+              if (re->r2d != 0 || memcmp (re->mac, z16, 6) != 0)
                 continue;
               if (memcmp (re->ep_ip, src_ip, 16) == 0
                   && re->ep_port == src_port
@@ -526,7 +526,7 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
           if (anchor)
             {
               if (sig_st < 0)
-                sig_st = ibs_verify (cry->ibs_mpk, claimed, 16, pl, pl_sz,
+                sig_st = ibs_verify (cry->ibs_mpk, claimed, 6, pl, pl_sz,
                                      sig)
                              ? 1
                              : 0;
@@ -691,21 +691,21 @@ adm_judge_ibs (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
 }
 
 static bool
-adm_judge_aead_i (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t lla[16],
-                  bool has_lla, const uint8_t src_ip[16], uint16_t src_port,
+adm_judge_aead_i (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t mac[6],
+                  bool has_mac, const uint8_t src_ip[16], uint16_t src_port,
                   uint64_t ts, AdjOut *out)
 {
   memset (out, 0, sizeof (*out));
   out->res = ADJ_DROP;
-  if (!has_lla || !lla || !IS_LLA_VAL (lla)
-      || memcmp (lla, cfg->addr, 16) == 0)
+  if (!has_mac || !mac || !MAC_IS_VAL (mac)
+      || memcmp (mac, cfg->mac, 6) == 0)
     {
       a->drop_oth++;
       return false;
     }
-  memcpy (out->lla, lla, 16);
-  out->has_lla = true;
-  AdmEnt *e = adm_fnd (a, lla);
+  memcpy (out->mac, mac, 6);
+  out->has_mac = true;
+  AdmEnt *e = adm_fnd (a, mac);
   if (!e)
     {
       a->drop_oth++;
@@ -743,12 +743,12 @@ adm_judge_aead_i (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t lla[16],
 }
 
 bool
-adm_judge_aead (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t lla[16],
-                bool has_lla, const uint8_t src_ip[16], uint16_t src_port,
+adm_judge_aead (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t mac[6],
+                bool has_mac, const uint8_t src_ip[16], uint16_t src_port,
                 uint64_t ts, AdjOut *out)
 {
   adm_lock (a);
-  bool ok = adm_judge_aead_i (a, rt, cfg, lla, has_lla, src_ip, src_port,
+  bool ok = adm_judge_aead_i (a, rt, cfg, mac, has_mac, src_ip, src_port,
                               ts, out);
   adm_unlock (a);
   return ok;
@@ -762,7 +762,7 @@ adm_tick_i (Adm *a, Rt *rt, Cry *cry, Adv *adv, const Cfg *cfg, uint64_t ts)
   for (uint32_t i = 0; i < a->cnt; i++)
     {
       AdmEnt *e = &a->arr[i];
-      Re *re = rt_dir_ent (rt, e->lla);
+      Re *re = rt_dir_ent (rt, e->mac);
       if (e->st == ADM_ADMITTED && !e->tp_tcp && re
           && rt_ka_dead (re, ts))
         e->st = ADM_SUSPECT;
@@ -779,9 +779,9 @@ adm_tick_i (Adm *a, Rt *rt, Cry *cry, Adv *adv, const Cfg *cfg, uint64_t ts)
           e->kx_cur = false;
           e->chal_ok = false;
           if (cry)
-            cry_peer_drop (cry, e->lla);
+            cry_peer_drop (cry, e->mac);
           if (adv)
-            adv_ses_drop (adv, e->lla);
+            adv_ses_drop (adv, e->mac);
         }
       if (e->st == ADM_DEAD && e->is_static)
         {
@@ -845,7 +845,7 @@ adm_tick_i (Adm *a, Rt *rt, Cry *cry, Adv *adv, const Cfg *cfg, uint64_t ts)
       if (e->st == ADM_DEAD && !e->is_static && e->ts_dead > 0
           && ts > e->ts_dead && (ts - e->ts_dead) > RT_DED_TS)
         {
-          rt_dir_del (rt, e->lla);
+          rt_dir_del (rt, e->mac);
           memmove (&a->arr[i], &a->arr[i + 1],
                    (size_t)(a->cnt - i - 1) * sizeof (AdmEnt));
           a->cnt--;

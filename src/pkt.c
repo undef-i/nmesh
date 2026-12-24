@@ -98,11 +98,11 @@ pkt_enc_psk (Cry *s, const uint8_t hdr[PKT_CH_SZ], const uint8_t *payload,
 }
 
 uint8_t *
-pkt_enc_to (Cry *s, const uint8_t dst_lla[16], const uint8_t hdr[PKT_CH_SZ],
+pkt_enc_to (Cry *s, const uint8_t dst_mac[6], const uint8_t hdr[PKT_CH_SZ],
             const uint8_t *payload, size_t pl_len, uint8_t *buf,
             size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_lla))
+  if (!cry_peer_ready (s, dst_mac))
     {
       if (out_len)
         *out_len = 0;
@@ -110,7 +110,7 @@ pkt_enc_to (Cry *s, const uint8_t dst_lla[16], const uint8_t hdr[PKT_CH_SZ],
     }
   uint8_t nonce[PKT_NONCE_SZ], mac[PKT_MAC_SZ];
   uint8_t *ct_ptr = pkt_enc_stage (buf, hdr, payload, pl_len);
-  if (cry_enc_to (s, dst_lla, ct_ptr, pl_len + PKT_CH_SZ, NULL, 0, nonce,
+  if (cry_enc_to (s, dst_mac, ct_ptr, pl_len + PKT_CH_SZ, NULL, 0, nonce,
                   mac, ct_ptr)
       != 0)
     {
@@ -124,9 +124,9 @@ pkt_enc_to (Cry *s, const uint8_t dst_lla[16], const uint8_t hdr[PKT_CH_SZ],
 uint8_t *
 data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
                  uint8_t rel_f, uint8_t hop_c, uint64_t cnt,
-                 const uint8_t dst_lla[16], size_t *out_len)
+                 const uint8_t dst_mac[6], size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_lla))
+  if (!cry_peer_ready (s, dst_mac))
     {
       if (out_len)
         *out_len = 0;
@@ -139,7 +139,7 @@ data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_DATA, rel_f, hop_c, hdr);
   memcpy (inner_ptr, hdr, PKT_CH_SZ);
-  if (cry_enc_cnt_to (s, dst_lla, cnt, inner_ptr, pl_len + PKT_CH_SZ, NULL,
+  if (cry_enc_cnt_to (s, dst_mac, cnt, inner_ptr, pl_len + PKT_CH_SZ, NULL,
                       0, pkt_ptr, pkt_ptr + PKT_NONCE_SZ, inner_ptr)
       != 0)
     {
@@ -153,24 +153,24 @@ data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
 
 uint8_t *
 data_bld_zc (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len, uint8_t rel_f,
-             uint8_t hop_c, const uint8_t dst_lla[16], size_t *out_len)
+             uint8_t hop_c, const uint8_t dst_mac[6], size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_lla))
+  if (!cry_peer_ready (s, dst_mac))
     {
       if (out_len)
         *out_len = 0;
       return NULL;
     }
   return data_bld_zc_cnt (s, ipv6_ptr_start, ipv6_len, rel_f, hop_c,
-                          cry_cnt_take (s, 1), dst_lla, out_len);
+                          cry_cnt_take (s, 1), dst_mac, out_len);
 }
 
 uint8_t *
 frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
-             size_t off, bool mf, uint8_t rel_f, const uint8_t dest_tail[4],
-             uint8_t hop_c, const uint8_t dst_lla[16], size_t *out_len)
+             size_t off, bool mf, uint8_t rel_f, const uint8_t dest_mac[6],
+             uint8_t hop_c, const uint8_t dst_mac[6], size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_lla))
+  if (!cry_peer_ready (s, dst_mac))
     {
       if (out_len)
         *out_len = 0;
@@ -186,18 +186,18 @@ frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
       = (uint16_t)((off / FRAG_OFF_UNIT) | (mf ? FRAG_MF_MASK : 0U));
   u16_wr (payload + 4, off_mf);
   pl_len += sizeof (FragHdr);
-  if (rel_f != 0 && dest_tail != NULL)
+  if (rel_f != 0 && dest_mac != NULL)
     {
-      payload -= 4;
-      memcpy (payload, dest_tail, 4);
-      pl_len += 4;
+      payload -= 6;
+      memcpy (payload, dest_mac, 6);
+      pl_len += 6;
     }
   uint8_t *pkt_ptr = payload - PKT_HDR_SZ;
   uint8_t *inner_ptr = payload - PKT_CH_SZ;
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_FRAG, rel_f, hop_c, hdr);
   memcpy (inner_ptr, hdr, PKT_CH_SZ);
-  if (cry_enc_to (s, dst_lla, inner_ptr, pl_len + PKT_CH_SZ, NULL, 0,
+  if (cry_enc_to (s, dst_mac, inner_ptr, pl_len + PKT_CH_SZ, NULL, 0,
                   pkt_ptr, pkt_ptr + PKT_NONCE_SZ, inner_ptr)
       != 0)
     {
@@ -210,22 +210,22 @@ frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
 }
 
 uint8_t *
-stat_req_bld (Cry *s, uint32_t req_id, const uint8_t dst_lla[16],
+stat_req_bld (Cry *s, uint32_t req_id, const uint8_t dst_mac[6],
               uint8_t *buf, size_t *out_len)
 {
   uint8_t payload[4];
   u32_wr (payload, req_id);
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_STAT_REQ, 0, 32, hdr);
-  if (!dst_lla)
+  if (!dst_mac)
     return pkt_enc_psk (s, hdr, payload, sizeof (payload), buf, out_len);
-  return pkt_enc_to (s, dst_lla, hdr, payload, sizeof (payload), buf, out_len);
+  return pkt_enc_to (s, dst_mac, hdr, payload, sizeof (payload), buf, out_len);
 }
 
 uint8_t *
 stat_rsp_bld (Cry *s, uint32_t req_id, uint64_t total_len, uint64_t off,
               const uint8_t *chunk, size_t chunk_len,
-              const uint8_t dst_lla[16], uint8_t *buf, size_t *out_len)
+              const uint8_t dst_mac[6], uint8_t *buf, size_t *out_len)
 {
   if (!chunk || chunk_len > STAT_RSP_CHUNK_MAX)
     return NULL;
@@ -236,10 +236,10 @@ stat_rsp_bld (Cry *s, uint32_t req_id, uint64_t total_len, uint64_t off,
   memcpy (payload + sizeof (StatHdr), chunk, chunk_len);
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_STAT_RSP, 0, 32, hdr);
-  if (!dst_lla)
+  if (!dst_mac)
     return pkt_enc_psk (s, hdr, payload, sizeof (StatHdr) + chunk_len, buf,
                         out_len);
-  return pkt_enc_to (s, dst_lla, hdr, payload, sizeof (StatHdr) + chunk_len,
+  return pkt_enc_to (s, dst_mac, hdr, payload, sizeof (StatHdr) + chunk_len,
                      buf, out_len);
 }
 
@@ -293,10 +293,10 @@ pkt_dec (Cry *s, uint8_t *raw, size_t raw_len, uint8_t *pt_buf,
 }
 
 int
-pkt_dec_from (Cry *s, const uint8_t src_lla[16], uint8_t *raw, size_t raw_len,
+pkt_dec_from (Cry *s, const uint8_t src_mac[6], uint8_t *raw, size_t raw_len,
               uint8_t *pt_buf, size_t pt_len, PktHdr *hdr_out,
               uint8_t **pt_out, size_t *pt_len_out,
-              bool *used_psk, uint8_t matched_lla[16], int *fail)
+              bool *used_psk, uint8_t matched_mac[6], int *fail)
 {
   const uint8_t *nonce, *mac, *ct;
   size_t ct_len;
@@ -312,11 +312,11 @@ pkt_dec_from (Cry *s, const uint8_t src_lla[16], uint8_t *raw, size_t raw_len,
       return -1;
     }
   bool psk = false;
-  if (matched_lla)
-    memset (matched_lla, 0, 16);
+  if (matched_mac)
+    memset (matched_mac, 0, 6);
   bool sid_hit = false;
-  if (cry_dec_from (s, src_lla, ct, ct_len, NULL, 0, nonce, mac, pt,
-                    matched_lla, &sid_hit)
+  if (cry_dec_from (s, src_mac, ct, ct_len, NULL, 0, nonce, mac, pt,
+                    matched_mac, &sid_hit)
       != 0)
     {
       if (cry_dec (s, ct, ct_len, NULL, 0, nonce, mac, pt) != 0)

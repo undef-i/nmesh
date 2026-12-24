@@ -146,8 +146,9 @@ typedef struct LoopRxCtx
   PPool *pool;
   Adv *adv;
   Adm *adm;
-  uint8_t id_lla[16];
+  uint8_t id_mac[6];
   bool has_id;
+  bool direct;
 } LoopRxCtx;
 static bool on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src,
                           void *arg);
@@ -622,7 +623,7 @@ tap_loop (void *arg)
   return NULL;
 }
 
-static bool lla_is_z (const uint8_t lla[16]);
+static bool mac_is_z (const uint8_t mac[6]);
 
 static _Atomic uint64_t g_pulse_none_cnt;
 static _Atomic uint64_t g_fwd_noroute_cnt;
@@ -631,7 +632,7 @@ static _Atomic uint64_t g_tap_drop_cnt;
 
 #define PRB_KICK_MAX 16
 static pthread_mutex_t g_kick_lk = PTHREAD_MUTEX_INITIALIZER;
-static uint8_t g_kick_lla[PRB_KICK_MAX][16];
+static uint8_t g_kick_mac[PRB_KICK_MAX][6];
 static int g_kick_cnt;
 
 void
@@ -641,16 +642,16 @@ fwd_drop_note (void)
 }
 
 void
-fwd_noroute_note (const uint8_t dest_lla[16])
+fwd_noroute_note (const uint8_t dest_mac[6])
 {
   atomic_fetch_add_explicit (&g_fwd_noroute_cnt, 1, memory_order_relaxed);
-  if (!dest_lla || lla_is_z (dest_lla))
+  if (!dest_mac || mac_is_z (dest_mac))
     return;
   pthread_mutex_lock (&g_kick_lk);
   bool dup = false;
   for (int i = 0; i < g_kick_cnt; i++)
     {
-      if (memcmp (g_kick_lla[i], dest_lla, 16) == 0)
+      if (memcmp (g_kick_mac[i], dest_mac, 6) == 0)
         {
           dup = true;
           break;
@@ -658,7 +659,7 @@ fwd_noroute_note (const uint8_t dest_lla[16])
     }
   if (!dup && g_kick_cnt < PRB_KICK_MAX)
     {
-      memcpy (g_kick_lla[g_kick_cnt], dest_lla, 16);
+      memcpy (g_kick_mac[g_kick_cnt], dest_mac, 6);
       g_kick_cnt++;
     }
   pthread_mutex_unlock (&g_kick_lk);
@@ -674,8 +675,8 @@ typedef struct
   size_t pt_len;
   int dec_res;
   bool used_psk;
-  uint8_t peer_lla[16];
-  bool has_peer_lla;
+  uint8_t peer_mac[6];
+  bool has_peer_mac;
   bool want_ckie;
   uint8_t drop_why;
   uint8_t drop_rsn;
@@ -725,7 +726,7 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
       res_arr[i].drop_rsn = 0;
       res_arr[i].rp_known = false;
       res_arr[i].aead_fail = 0;
-      res_arr[i].has_peer_lla = false;
+      res_arr[i].has_peer_mac = false;
       uint8_t raw_hdr_type = 0;
       if (cry_ctx->auth_ibs && raw_len >= PKT_CH_SZ)
         raw_hdr_type = (uint8_t)(raw[0] & PKT_TF_TYPE_MASK);
@@ -747,7 +748,7 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
           res_arr[i].pt_len = IBS_CKIE_PL_SZ;
           res_arr[i].dec_res = 0;
           res_arr[i].used_psk = false;
-          res_arr[i].has_peer_lla = false;
+          res_arr[i].has_peer_mac = false;
           continue;
         }
       if (is_ibs && (raw_hdr_type == PT_IBS_PING
@@ -758,10 +759,10 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
           if (raw_len >= PKT_CH_SZ + pl_sz + IBS_SIG_SZ)
             {
               const uint8_t *pl = raw + PKT_CH_SZ;
-              const uint8_t *peer_lla = pl + 16;
+              const uint8_t *peer_mac = pl + 16;
               const uint8_t *sig = raw + PKT_CH_SZ + pl_sz;
-              memcpy (res_arr[i].peer_lla, peer_lla, 16);
-              res_arr[i].has_peer_lla = IS_LLA_VAL (peer_lla);
+              memcpy (res_arr[i].peer_mac, peer_mac, 6);
+              res_arr[i].has_peer_mac = MAC_IS_VAL (peer_mac);
               res_arr[i].sig = sig;
               {
                 res_arr[i].hdr.pkt_type = (raw_hdr_type == PT_IBS_PING)
@@ -773,8 +774,8 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
                 res_arr[i].pt_len = pl_sz;
                 res_arr[i].dec_res = 0;
                 res_arr[i].used_psk = false;
-                memcpy (res_arr[i].peer_lla, peer_lla, 16);
-                res_arr[i].has_peer_lla = IS_LLA_VAL (peer_lla);
+                memcpy (res_arr[i].peer_mac, peer_mac, 6);
+                res_arr[i].has_peer_mac = MAC_IS_VAL (peer_mac);
               }
             }
           if (res_arr[i].dec_res == 0)
@@ -796,26 +797,26 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
             }
           continue;
         }
-      uint8_t src_lla[16] = { 0 };
-      bool has_src_lla
-          = rt && rt_ep_peer_lla (rt, pkt_arr[i].src_ip, pkt_arr[i].src_port,
-                                  src_lla);
+      uint8_t src_mac[6] = { 0 };
+      bool has_src_mac
+          = rt && rt_ep_peer_mac (rt, pkt_arr[i].src_ip, pkt_arr[i].src_port,
+                                  src_mac);
       res_arr[i].used_psk = false;
-      memset (res_arr[i].peer_lla, 0, 16);
-      res_arr[i].has_peer_lla = false;
+      memset (res_arr[i].peer_mac, 0, 6);
+      res_arr[i].has_peer_mac = false;
       res_arr[i].dec_res
-          = pkt_dec_from (cry_ctx, has_src_lla ? src_lla : NULL,
+          = pkt_dec_from (cry_ctx, has_src_mac ? src_mac : NULL,
                           pkt_arr[i].data, pkt_arr[i].data_len, NULL, 0,
                           &res_arr[i].hdr, &res_arr[i].pt,
                           &res_arr[i].pt_len,
-                          &res_arr[i].used_psk, res_arr[i].peer_lla,
+                          &res_arr[i].used_psk, res_arr[i].peer_mac,
                           &res_arr[i].aead_fail);
       if (res_arr[i].dec_res != 0)
         {
           res_arr[i].drop_why = DROP_WHY_AEAD;
           continue;
         }
-      res_arr[i].has_peer_lla = IS_LLA_VAL (res_arr[i].peer_lla);
+      res_arr[i].has_peer_mac = MAC_IS_VAL (res_arr[i].peer_mac);
       if (!psk_dec_ok (res_arr[i].used_psk, is_loopback,
                        res_arr[i].hdr.pkt_type))
         {
@@ -836,13 +837,13 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
 }
 
 static bool
-p_is_me (const Rt *rt, const uint8_t our_lla[16], const uint8_t ip[16],
+p_is_me (const Rt *rt, const uint8_t our_mac[6], const uint8_t ip[16],
          uint16_t port)
 {
   for (uint32_t i = 0; i < rt->cnt; i++)
     {
       const Re *re = &rt->re_arr[i];
-      if (memcmp (re->lla, our_lla, 16) != 0)
+      if (memcmp (re->mac, our_mac, 6) != 0)
         continue;
       if (re->r2d != 0)
         continue;
@@ -873,16 +874,16 @@ is_ip_loopback (const uint8_t ip[16])
 }
 
 static bool
-lla_is_z (const uint8_t lla[16])
+mac_is_z (const uint8_t mac[6])
 {
-  static const uint8_t z_lla[16] = { 0 };
-  return memcmp (lla, z_lla, 16) == 0;
+  static const uint8_t z_mac[6] = { 0 };
+  return memcmp (mac, z_mac, 6) == 0;
 }
 
 static Re *
-rt_re_fnd (Rt *rt, const uint8_t lla[16])
+rt_re_fnd (Rt *rt, const uint8_t mac[6])
 {
-  if (!rt || !lla)
+  if (!rt || !mac)
     return NULL;
   Re *best = NULL;
   for (uint32_t i = 0; i < rt->cnt; i++)
@@ -890,7 +891,7 @@ rt_re_fnd (Rt *rt, const uint8_t lla[16])
       Re *re = &rt->re_arr[i];
       if (re->r2d != 0)
         continue;
-      if (memcmp (re->lla, lla, 16) != 0)
+      if (memcmp (re->mac, mac, 6) != 0)
         continue;
       if (re->state == RT_DED || re->ep_port == 0)
         continue;
@@ -954,9 +955,9 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
   if (!udp || !cry_ctx || !rt || !cfg || !re)
     return;
   bool use_tcp = tap_tx_use_tcp (rt, cfg, re->ep_ip, re->ep_port);
-  if (!lla_is_z (re->lla) && may_rel && cfg->p2p)
+  if (!mac_is_z (re->mac) && may_rel && cfg->p2p)
     {
-      RtDec rd = rt_sel (rt, re->lla, true);
+      RtDec rd = rt_sel (rt, re->mac, true);
       if (rd.type == RT_REL
           && !tap_tx_use_tcp (rt, cfg, rd.rel.relay_ip, rd.rel.relay_port))
         {
@@ -967,7 +968,7 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
             return;
           uint8_t hp_buf[UDP_PL_MAX];
           size_t hp_len = 0;
-          hp_bld (cry_ctx, cfg->addr, re->lla, rd.rel.relay_lla, hp_buf,
+          hp_bld (cry_ctx, cfg->mac, re->mac, rd.rel.relay_mac, hp_buf,
                   &hp_len);
           if (tp_send_ctrl (udp, rt, cfg, rd.rel.relay_ip, rd.rel.relay_port,
                             hp_buf, hp_len))
@@ -998,7 +999,7 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
         {
           Adm *adm = adm_glob ();
           adm_lock (adm);
-          AdmEnt *ae = adm_fnd (adm, re->lla);
+          AdmEnt *ae = adm_fnd (adm, re->mac);
           if (ae)
             {
               ae_ok = true;
@@ -1030,22 +1031,22 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
       size_t p_len = 0;
       if (cry_ctx->auth_ibs)
         {
-          if (!lla_is_z (re->lla))
+          if (!mac_is_z (re->mac))
             {
               uint8_t pl[PING_PL_SZ];
               pl_u64_wr (pl, w_ts);
               pl_u64_wr (pl + 8, sid);
-              memcpy (pl + 16, cfg->addr, 16);
-              pl_u16_wr (pl + 32, cfg->port);
-              pl_u64_wr (pl + 34, p_tok);
+              memcpy (pl + 16, cfg->mac, 6);
+              pl_u16_wr (pl + 22, cfg->port);
+              pl_u64_wr (pl + 24, p_tok);
               uint8_t phdr[PKT_CH_SZ];
               hdr_bld (PT_PING, 0, 32, phdr);
-              pkt_enc_to (cry_ctx, re->lla, phdr, pl, sizeof (pl), p_buf,
+              pkt_enc_to (cry_ctx, re->mac, phdr, pl, sizeof (pl), p_buf,
                           &p_len);
             }
         }
       else
-        ping_bld (cry_ctx, cfg->addr, cfg->port, w_ts, sid, p_tok, p_buf,
+        ping_bld (cry_ctx, cfg->mac, cfg->port, w_ts, sid, p_tok, p_buf,
                   &p_len);
       if (p_len > 0
           && tp_send_ctrl (udp, rt, cfg, re->ep_ip, re->ep_port, p_buf,
@@ -1069,17 +1070,17 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
       else if (tp_pick_none (rt, cfg, re->ep_ip, re->ep_port))
         atomic_fetch_add_explicit (&g_pulse_none_cnt, 1,
                                    memory_order_relaxed);
-      if (may_rel && p_len > 0 && !lla_is_z (re->lla)
+      if (may_rel && p_len > 0 && !mac_is_z (re->mac)
           && tp_mask_has (cfg->tp_mask, TP_PROTO_UDP))
         {
           uint8_t u_buf[UDP_PL_MAX];
           size_t u_len = 0;
           const uint8_t *u_ckie = ae_ckie_ok ? ae_ckie : NULL;
           if (cry_ctx->auth_ibs)
-            ibs_ping_bld (cry_ctx, cfg->addr, cfg->port, w_ts, sid, p_tok,
-                          cfg->addr, u_ckie, u_buf, &u_len);
+            ibs_ping_bld (cry_ctx, cfg->mac, cfg->port, w_ts, sid, p_tok,
+                          u_ckie, u_buf, &u_len);
           else
-            ping_bld (cry_ctx, cfg->addr, cfg->port, w_ts, sid, p_tok, u_buf,
+            ping_bld (cry_ctx, cfg->mac, cfg->port, w_ts, sid, p_tok, u_buf,
                       &u_len);
           if (u_len > 0
               && udp_tx (udp, re->ep_ip, re->ep_port, u_buf, u_len) == 1
@@ -1087,7 +1088,7 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
             {
               Adm *adm = adm_glob ();
               adm_lock (adm);
-              AdmEnt *ae = adm_fnd (adm, re->lla);
+              AdmEnt *ae = adm_fnd (adm, re->mac);
               if (ae && ae->ckie_in_ok
                   && memcmp (ae->ckie_in, ae_ckie, IBS_CKIE_SZ) == 0
                   && memcmp (re->ep_ip, ae->ckie_src_ip, 16) == 0
@@ -1112,7 +1113,7 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
     {
       Adm *adm = adm_glob ();
       adm_lock (adm);
-      AdmEnt *ae = adm_fnd (adm, re->lla);
+      AdmEnt *ae = adm_fnd (adm, re->mac);
       if (ae)
         {
           ae_ok = true;
@@ -1143,10 +1144,10 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
                            | (uint64_t)u32_rnd ());
     }
   if (cry_ctx->auth_ibs)
-    ibs_ping_bld (cry_ctx, cfg->addr, cfg->port, w_ts, sid, p_tok,
-                  cfg->addr, ckie_arm ? ckie_ptr : NULL, p_buf, &p_len);
+    ibs_ping_bld (cry_ctx, cfg->mac, cfg->port, w_ts, sid, p_tok,
+                  ckie_arm ? ckie_ptr : NULL, p_buf, &p_len);
   else
-    ping_bld (cry_ctx, cfg->addr, cfg->port, w_ts, sid, p_tok, p_buf, &p_len);
+    ping_bld (cry_ctx, cfg->mac, cfg->port, w_ts, sid, p_tok, p_buf, &p_len);
   if (tp_send_ctrl (udp, rt, cfg, re->ep_ip, re->ep_port, p_buf, p_len))
     {
       ctrl_tx_mark (rt, &rt->ping_tx_cnt, p_len, re->ep_ip, re->ep_port, ts);
@@ -1167,7 +1168,7 @@ pulse_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Re *re, uint64_t ts,
         {
           Adm *adm = adm_glob ();
           adm_lock (adm);
-          AdmEnt *ae = adm_fnd (adm, re->lla);
+          AdmEnt *ae = adm_fnd (adm, re->mac);
           if (ae && ae->ckie_in_ok
               && memcmp (ae->ckie_in, ae_ckie, IBS_CKIE_SZ) == 0)
             ae->ckie_in_ok = false;
@@ -1184,11 +1185,11 @@ static void
 prb_kick_drn (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
               uint64_t ts)
 {
-  uint8_t pend[PRB_KICK_MAX][16];
+  uint8_t pend[PRB_KICK_MAX][6];
   pthread_mutex_lock (&g_kick_lk);
   int n = g_kick_cnt;
   if (n > 0)
-    memcpy (pend, g_kick_lla, (size_t)n * 16U);
+    memcpy (pend, g_kick_mac, (size_t)n * 6U);
   g_kick_cnt = 0;
   pthread_mutex_unlock (&g_kick_lk);
   for (int i = 0; i < n; i++)
@@ -1199,7 +1200,7 @@ prb_kick_drn (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
           for (uint32_t k = 0; k < rt->cnt; k++)
             {
               Re *ue = &rt->re_arr[k];
-              if (ue->r2d != 0 || !lla_is_z (ue->lla) || ue->ep_port == 0)
+              if (ue->r2d != 0 || !mac_is_z (ue->mac) || ue->ep_port == 0)
                 continue;
               if (ue->state == RT_DED)
                 continue;
@@ -1211,7 +1212,7 @@ prb_kick_drn (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
         }
       if (re->r2d != 0)
         continue;
-      if (memcmp (re->lla, cfg->addr, 16) == 0)
+      if (memcmp (re->mac, cfg->mac, 6) == 0)
         continue;
       if (!cfg->p2p && !re->is_static)
         continue;
@@ -1264,10 +1265,10 @@ loss_pct_compose (uint32_t lhs_pct, uint32_t rhs_pct, uint32_t *out_pct)
 }
 
 static bool
-rt_rel_rem_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
+rt_rel_rem_loss (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel,
                  uint32_t *out_pct)
 {
-  if (!rt || !dst_lla || !sel || !out_pct || sel->type != RT_REL)
+  if (!rt || !dst_mac || !sel || !out_pct || sel->type != RT_REL)
     return false;
   bool found = false;
   uint32_t best = UINT32_MAX;
@@ -1278,7 +1279,7 @@ rt_rel_rem_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
         continue;
       if (re->r2d == 0)
         continue;
-      if (memcmp (re->lla, dst_lla, 16) != 0)
+      if (memcmp (re->mac, dst_mac, 6) != 0)
         continue;
       if (memcmp (re->ep_ip, sel->rel.relay_ip, 16) != 0)
         continue;
@@ -1299,10 +1300,10 @@ rt_rel_rem_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
 }
 
 static bool
-rt_show_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
+rt_show_loss (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel,
               uint32_t *out_pct)
 {
-  if (!rt || !dst_lla || !sel || !out_pct)
+  if (!rt || !dst_mac || !sel || !out_pct)
     return false;
   if (sel->type == RT_DIR)
     {
@@ -1311,7 +1312,7 @@ rt_show_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
           const Re *re = &rt->re_arr[i];
           if (re->state != RT_ACT || re->r2d != 0)
             continue;
-          if (memcmp (re->lla, dst_lla, 16) != 0)
+          if (memcmp (re->mac, dst_mac, 6) != 0)
             continue;
           if (memcmp (re->ep_ip, sel->dir.ip, 16) != 0
               || re->ep_port != sel->dir.port)
@@ -1334,7 +1335,7 @@ rt_show_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
           uint32_t rem_pct = 0;
           if (!rt_loss_pct_get (re, &loc_pct))
             return false;
-          if (!rt_rel_rem_loss (rt, dst_lla, sel, &rem_pct))
+          if (!rt_rel_rem_loss (rt, dst_mac, sel, &rem_pct))
             return false;
           return loss_pct_compose (loc_pct, rem_pct, out_pct);
         }
@@ -1344,9 +1345,9 @@ rt_show_loss (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
 }
 
 static int32_t
-rt_rel_rem_rtt (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel)
+rt_rel_rem_rtt (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel)
 {
-  if (!rt || !dst_lla || !sel || sel->type != RT_REL)
+  if (!rt || !dst_mac || !sel || sel->type != RT_REL)
     return RT_F_INF;
   int32_t m_rd = RT_F_INF;
   for (uint32_t i = 0; i < rt->cnt; i++)
@@ -1356,7 +1357,7 @@ rt_rel_rem_rtt (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel)
         continue;
       if (re->r2d == 0)
         continue;
-      if (memcmp (re->lla, dst_lla, 16) != 0)
+      if (memcmp (re->mac, dst_mac, 6) != 0)
         continue;
       if (memcmp (re->ep_ip, sel->rel.relay_ip, 16) != 0)
         continue;
@@ -1372,7 +1373,7 @@ rt_rel_rem_rtt (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel)
 }
 
 static int32_t
-rt_loc_rtt (const Rt *rt, const uint8_t dst_lla[16], const uint8_t ip[16],
+rt_loc_rtt (const Rt *rt, const uint8_t dst_mac[6], const uint8_t ip[16],
             uint16_t port, bool use_tcp)
 {
   if (!rt || !ip || port == 0)
@@ -1387,7 +1388,7 @@ rt_loc_rtt (const Rt *rt, const uint8_t dst_lla[16], const uint8_t ip[16],
         continue;
       if (re->r2d != 0)
         continue;
-      if (dst_lla && memcmp (re->lla, dst_lla, 16) != 0)
+      if (dst_mac && memcmp (re->mac, dst_mac, 6) != 0)
         continue;
       if (memcmp (re->ep_ip, ip, 16) != 0)
         continue;
@@ -1401,16 +1402,16 @@ rt_loc_rtt (const Rt *rt, const uint8_t dst_lla[16], const uint8_t ip[16],
 }
 
 static int32_t
-rt_show_rtt (const Rt *rt, const uint8_t dst_lla[16], const RtDec *sel,
+rt_show_rtt (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel,
              bool use_tcp)
 {
-  if (!rt || !dst_lla || !sel)
+  if (!rt || !dst_mac || !sel)
     return RT_F_INF;
   if (sel->type == RT_DIR)
-    return rt_loc_rtt (rt, dst_lla, sel->dir.ip, sel->dir.port, use_tcp);
+    return rt_loc_rtt (rt, dst_mac, sel->dir.ip, sel->dir.port, use_tcp);
   if (sel->type == RT_REL)
     {
-      int32_t m_rd = rt_rel_rem_rtt (rt, dst_lla, sel);
+      int32_t m_rd = rt_rel_rem_rtt (rt, dst_mac, sel);
       int32_t m_lr = rt_loc_rtt (rt, NULL, sel->rel.relay_ip,
                                  sel->rel.relay_port, use_tcp);
       if (m_rd == RT_F_INF || m_lr == RT_F_INF)
@@ -1456,7 +1457,7 @@ status_map_cmp (const void *a, const void *b)
 {
   const RtMap *ma = *(RtMap *const *)a;
   const RtMap *mb = *(RtMap *const *)b;
-  return memcmp (ma->lla, mb->lla, 16);
+  return memcmp (ma->mac, mb->mac, 6);
 }
 
 static void
@@ -1471,24 +1472,23 @@ fmt_ep (char *buf, size_t cap, const uint8_t ip[16], uint16_t port)
 }
 
 static void
-fmt_id (char *buf, size_t cap, uint32_t id)
+fmt_id (char *buf, size_t cap, uint64_t id)
 {
-  uint8_t lla[16] = { 0 };
-  lla[0] = 0xfe;
-  lla[1] = 0x80;
-  lla[12] = (uint8_t)(id >> 24);
-  lla[13] = (uint8_t)(id >> 16);
-  lla[14] = (uint8_t)(id >> 8);
-  lla[15] = (uint8_t)id;
-  inet_ntop (AF_INET6, lla, buf, cap);
+  uint8_t mac[6];
+  for (int i = 5; i >= 0; i--)
+    {
+      mac[i] = (uint8_t)id;
+      id >>= 8;
+    }
+  fmt_mac (buf, cap, mac);
 }
 
 static void
-status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[16],
+status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
                  const Pth *p)
 {
   char dst_str[INET6_ADDRSTRLEN];
-  inet_ntop (AF_INET6, dst, dst_str, sizeof (dst_str));
+  fmt_mac (dst_str, sizeof (dst_str), dst);
   char ep_str[64];
   fmt_ep (ep_str, sizeof (ep_str), p->ep_ip, p->ep_port);
   if (p->r2d == 0)
@@ -1517,7 +1517,7 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[16],
   else
     {
       char nh_str[INET6_ADDRSTRLEN];
-      inet_ntop (AF_INET6, p->nhop_lla, nh_str, sizeof (nh_str));
+      fmt_mac (nh_str, sizeof (nh_str), p->nhop_mac);
       snprintf (row->path, sizeof (row->path), "%s > %s (%s)", nh_str,
                 dst_str, ep_str);
     }
@@ -1537,7 +1537,7 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[16],
       dec.type = RT_REL;
       memcpy (dec.rel.relay_ip, p->ep_ip, 16);
       dec.rel.relay_port = p->ep_port;
-      memcpy (dec.rel.relay_lla, p->nhop_lla, 16);
+      memcpy (dec.rel.relay_mac, p->nhop_mac, 6);
     }
   bool use_tcp = tap_tx_use_tcp (rt, cfg, p->ep_ip, p->ep_port);
   row->metric = rt_pth_metric (rt, p);
@@ -1607,49 +1607,40 @@ status_rsp_tx_local (Cry *cry_ctx, const uint8_t dst_ip[16], uint16_t dst_port,
 }
 
 static bool
-mesh_lla_from_mac (const uint8_t *mac, const uint8_t base_lla[16],
-                   uint8_t out_lla[16])
+rt_key_get (const uint8_t *frame, const uint8_t our_mac[6],
+            uint8_t out_mac[6])
 {
-  if (!mac || !base_lla || !out_lla)
+  if (!frame || !MAC_IS_VAL (frame))
     return false;
-  if (mac[0] != 0x02 || mac[1] != 0x00)
+  memcpy (out_mac, frame, 6);
+  return memcmp (out_mac, our_mac, 6) != 0;
+}
+
+static bool
+mesh_dst_mac_from_frame (const uint8_t *frame, const uint8_t base_mac[6],
+                         uint8_t out_mac[6])
+{
+  (void)base_mac;
+  if (!frame || !MAC_IS_VAL (frame))
     return false;
-  memcpy (out_lla, base_lla, 16);
-  out_lla[12] = mac[2];
-  out_lla[13] = mac[3];
-  out_lla[14] = mac[4];
-  out_lla[15] = mac[5];
+  memcpy (out_mac, frame, 6);
   return true;
 }
 
 static bool
-rt_key_get (const uint8_t *frame, const uint8_t our_lla[16],
-            uint8_t out_lla[16])
+mesh_src_mac_from_frame (const uint8_t *frame, const uint8_t base_mac[6],
+                         uint8_t out_mac[6])
 {
-  if (!mesh_lla_from_mac (frame, our_lla, out_lla))
+  (void)base_mac;
+  if (!frame || !MAC_IS_VAL (frame + ETH_ALEN))
     return false;
-  return memcmp (out_lla, our_lla, 16) != 0;
-}
-
-static bool
-mesh_dst_lla_from_frame (const uint8_t *frame, const uint8_t base_lla[16],
-                         uint8_t out_lla[16])
-{
-  return mesh_lla_from_mac (frame, base_lla, out_lla);
-}
-
-static bool
-mesh_src_lla_from_frame (const uint8_t *frame, const uint8_t base_lla[16],
-                         uint8_t out_lla[16])
-{
-  if (!frame)
-    return false;
-  return mesh_lla_from_mac (frame + ETH_ALEN, base_lla, out_lla);
+  memcpy (out_mac, frame + ETH_ALEN, 6);
+  return true;
 }
 
 
 void
-rt_loc_add (Rt *rt, const uint8_t our_lla[16], uint16_t port, uint8_t tp_mask,
+rt_loc_add (Rt *rt, const uint8_t our_mac[6], uint16_t port, uint8_t tp_mask,
             uint64_t now)
 {
   struct ifaddrs *ifaddr = NULL;
@@ -1685,7 +1676,7 @@ rt_loc_add (Rt *rt, const uint8_t our_lla[16], uint16_t port, uint8_t tp_mask,
         continue;
       Re s_re;
       memset (&s_re, 0, sizeof (s_re));
-      memcpy (s_re.lla, our_lla, 16);
+      memcpy (s_re.mac, our_mac, 6);
       memcpy (s_re.ep_ip, ip, 16);
       s_re.ep_port = port;
       s_re.state = RT_ACT;
@@ -1694,7 +1685,7 @@ rt_loc_add (Rt *rt, const uint8_t our_lla[16], uint16_t port, uint8_t tp_mask,
       s_re.rt_m = 0;
       s_re.adv_m = 0;
       s_re.rto = RTO_INIT;
-      memcpy (s_re.nhop_lla, our_lla, 16);
+      memcpy (s_re.nhop_mac, our_mac, 6);
       rt_upd (rt, &s_re, now);
     }
   freeifaddrs (ifaddr);
@@ -1747,7 +1738,7 @@ cfg_reload_apply (Cfg *cfg, Cry *cry_ctx, Rt *rt, PPool *pool,
   if (cfg_load (cfg_path, &new_cfg) != 0)
     return;
   bogon_cfg_apply (&new_cfg);
-  if (memcmp (cfg->addr, new_cfg.addr, 16) != 0)
+  if (memcmp (cfg->mac, new_cfg.mac, 6) != 0)
     fprintf (stderr, "main: address changed in config but not hot-applied\n");
   if (cfg->port != new_cfg.port || cfg->l_exp != new_cfg.l_exp)
       fprintf (stderr,
@@ -1865,7 +1856,7 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
     rt_pmtu_ub_set (&rt, hw_mtu);
     rt_pmtu_base_set (&rt, cfg.default_phys_mtu);
   }
-  memcpy (rt.our_lla, cfg.addr, 16);
+  memcpy (rt.our_mac, cfg.mac, 6);
 
   int tap_fd = -1;
   bool tap_created = false;
@@ -1914,14 +1905,19 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
       goto out;
     }
   tap_created = true;
-  if (tap_addr_set (cfg.ifname, cfg.addr) != 0)
+  if (tap_setup (&cfg) != 0)
     {
-      fprintf (stderr, "main: failed to configure tap address\n");
+      fprintf (stderr, "main: failed to configure tap\n");
       goto out;
     }
   if (tap_mtu_set (cfg.ifname, cfg.mtu) != 0)
     {
       fprintf (stderr, "main: failed to configure tap mtu\n");
+      goto out;
+    }
+  if (tap_link_up (cfg.ifname) != 0)
+    {
+      fprintf (stderr, "main: failed to set tap link up\n");
       goto out;
     }
   printf ("main: tap device %s created (mtu=%u).\n", cfg.ifname,
@@ -1938,7 +1934,7 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
   udp_unr_cb_set (on_udp_unr);
   udp_drn_cb_set (on_udp_drn);
   printf ("main: udp bound to port %u\n", act_port);
-  rt_loc_add (&rt, cfg.addr, act_port, cfg.tp_mask, sys_ts ());
+  rt_loc_add (&rt, cfg.mac, act_port, cfg.tp_mask, sys_ts ());
   if (tp_rt_init (&tp_rt, act_port) != 0)
     {
       fprintf (stderr, "main: failed to bind tcp port %u\n", act_port);
@@ -1947,7 +1943,7 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
   tp_inited = true;
   {
     char addr_str[INET6_ADDRSTRLEN] = { 0 };
-    (void)inet_ntop (AF_INET6, cfg.addr, addr_str, sizeof (addr_str));
+    fmt_mac (addr_str, sizeof (addr_str), cfg.mac);
     const char *tp_str = cfg.tp_mask == (TP_MASK_UDP | TP_MASK_TCP)
                              ? "udp+tcp"
                              : (cfg.tp_mask == TP_MASK_UDP   ? "udp"
@@ -1957,7 +1953,7 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
                          : (cfg.tap_mode == TAP_MODE_PIPE ? "pipe"
                                                           : "auto");
     const TapCaps *caps = tap_caps ();
-    printf ("main: effective: address=%s port=%u transport=%s "
+    printf ("main: effective: mac=%s port=%u transport=%s "
             "tap_mode=%s p2p=%s mtu=%u gso: tcp=%d udp=%d\n",
             addr_str, (unsigned)act_port, tp_str, tm_str,
             cfg.p2p ? "enable" : "disable", (unsigned)cfg.mtu,
@@ -2290,8 +2286,8 @@ out:
 
 typedef struct
 {
-  uint8_t rt_key[16];
-  uint8_t tx_lla[16];
+  uint8_t rt_key[6];
+  uint8_t tx_mac[6];
   uint8_t tx_ip[16];
   uint16_t tx_port;
   uint16_t pmtu;
@@ -2304,7 +2300,7 @@ typedef struct
 
 typedef struct
 {
-  uint8_t dest_lla[16];
+  uint8_t dest_mac[6];
   TapTxPath tx_path;
   uint64_t val_ts;
   bool is_val;
@@ -2377,8 +2373,8 @@ typedef struct
 {
   uint64_t l_nh_ts;
   TapFast fast_path[256];
-  uint8_t (*flood_lla)[16];
-  size_t flood_lla_cap;
+  uint8_t (*flood_mac)[6];
+  size_t flood_mac_cap;
   uint8_t (*frag_bufs)[UDP_PL_MAX + TAP_HR];
   uint8_t (*uso_bufs)[TAP_F_MAX + TAP_HR + TAP_TR];
   uint8_t (*flood_frm)[TAP_F_MAX + TAP_HR + TAP_TR];
@@ -2387,6 +2383,7 @@ typedef struct
 } TapRun;
 
 static _Thread_local TapRun *g_tap_run;
+#define TAP_RING_MAX 32
 static _Thread_local uint8_t (*g_tap_frame_bufs)[TAP_F_MAX + TAP_HR + TAP_TR];
 
 static void *
@@ -2462,7 +2459,7 @@ tap_frame_bufs_get (void))[TAP_F_MAX + TAP_HR + TAP_TR]
   if (g_tap_frame_bufs)
     return g_tap_frame_bufs;
   g_tap_frame_bufs
-      = buf_alloc_align (32, sizeof (*g_tap_frame_bufs) * BATCH_MAX);
+      = buf_alloc_align (32, sizeof (*g_tap_frame_bufs) * TAP_RING_MAX);
   return g_tap_frame_bufs;
 }
 
@@ -2572,32 +2569,46 @@ tap_udp_sum_base (const uint8_t *ip, const uint8_t *udp, bool is_v6)
       sum = tap_sum_add (sum, ip + 12, 8);
     }
   sum += 17U;
-  sum += tap_u16_rd (udp + 0);
-  sum += tap_u16_rd (udp + 2);
+  (void)udp;
   return sum;
 }
 
 static uint16_t
-tap_tcp_sum_v4 (const uint8_t *ip4, const uint8_t *tcp, size_t tcp_len)
+tap_sum_part (uint32_t sum)
 {
-  uint32_t sum = 0;
-  sum = tap_sum_add (sum, ip4 + 12, 8);
-  sum += 6U;
-  sum += (uint16_t)tcp_len;
-  sum = tap_sum_add (sum, tcp, tcp_len);
-  return tap_sum_fld (sum);
+  while ((sum >> 16) != 0)
+    sum = (sum & 0xffffU) + (sum >> 16);
+  return (uint16_t)(sum & 0xffffU);
 }
 
 static uint16_t
-tap_tcp_sum_v6 (const uint8_t *ip6, const uint8_t *tcp, size_t tcp_len)
+tap_l4_part_v4 (const uint8_t *ip4, uint8_t proto, size_t l4_len)
 {
-  uint32_t sum = 0;
-  sum = tap_sum_add (sum, ip6 + 8, 32);
-  sum += (uint32_t)((tcp_len >> 16) & 0xffffU);
-  sum += (uint32_t)(tcp_len & 0xffffU);
-  sum += 6U;
-  sum = tap_sum_add (sum, tcp, tcp_len);
-  return tap_sum_fld (sum);
+  uint32_t sum = tap_sum_add (0, ip4 + 12, 8);
+  sum += proto;
+  sum += (uint16_t)l4_len;
+  return tap_sum_part (sum);
+}
+
+static uint16_t
+tap_l4_part_v6 (const uint8_t *ip6, uint8_t proto, size_t l4_len)
+{
+  uint32_t sum = tap_sum_add (0, ip6 + 8, 32);
+  sum += (uint32_t)((l4_len >> 16) & 0xffffU);
+  sum += (uint32_t)(l4_len & 0xffffU);
+  sum += proto;
+  return tap_sum_part (sum);
+}
+
+static void
+tap_seg_vnet_csum (uint8_t *dst_vnet, size_t csum_start, uint16_t csum_off)
+{
+  struct virtio_net_hdr vh;
+  memset (&vh, 0, sizeof (vh));
+  vh.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
+  vh.csum_start = (uint16_t)csum_start;
+  vh.csum_offset = csum_off;
+  memcpy (dst_vnet, &vh, sizeof (vh));
 }
 
 static bool
@@ -2738,12 +2749,10 @@ tap_tso_seg (TapTso *tso, uint8_t *dst_vnet, size_t *dst_len)
   tcp[13] = flags;
 
   size_t tcp_len = tso->tcp_hl + chunk_len;
-  tcp[16] = 0;
-  tcp[17] = 0;
   if (tso->is_v6)
     {
       tap_u16_wr (ip + 4, (uint16_t)tcp_len);
-      tap_u16_wr (tcp + 16, tap_tcp_sum_v6 (ip, tcp, tcp_len));
+      tap_u16_wr (tcp + 16, tap_l4_part_v6 (ip, 6U, tcp_len));
     }
   else
     {
@@ -2752,8 +2761,9 @@ tap_tso_seg (TapTso *tso, uint8_t *dst_vnet, size_t *dst_len)
       ip[10] = 0;
       ip[11] = 0;
       tap_u16_wr (ip + 10, tap_ip4_sum (ip, tso->ip_hl));
-      tap_u16_wr (tcp + 16, tap_tcp_sum_v4 (ip, tcp, tcp_len));
+      tap_u16_wr (tcp + 16, tap_l4_part_v4 (ip, 6U, tcp_len));
     }
+  tap_seg_vnet_csum (dst_vnet, tso->tcp_off, 16);
 
   *dst_len = VNET_HL + tso->pl_off + chunk_len;
   tso->pl_pos += chunk_len;
@@ -2854,16 +2864,8 @@ tap_uso_seg (TapUso *uso, uint8_t *dst_vnet, size_t *dst_len)
   uint8_t *udp = frm + uso->udp_off;
   uint16_t udp_len = (uint16_t)(8U + chunk_len);
   tap_u16_wr (udp + 4, udp_len);
-  udp[6] = 0;
-  udp[7] = 0;
   if (uso->is_v6)
-    {
-      tap_u16_wr (ip + 4, udp_len);
-      uint32_t sum = uso->sum_base + (uint32_t)udp_len + (uint32_t)udp_len;
-      sum = tap_sum_add (sum, frm + uso->pl_off, chunk_len);
-      uint16_t chk = tap_sum_fld (sum);
-      tap_u16_wr (udp + 6, (chk == 0) ? 0xffffU : chk);
-    }
+    tap_u16_wr (ip + 4, udp_len);
   else
     {
       uint16_t ip_len = (uint16_t)(uso->ip_hl + udp_len);
@@ -2871,11 +2873,9 @@ tap_uso_seg (TapUso *uso, uint8_t *dst_vnet, size_t *dst_len)
       ip[10] = 0;
       ip[11] = 0;
       tap_u16_wr (ip + 10, tap_ip4_sum (ip, uso->ip_hl));
-      uint32_t sum = uso->sum_base + (uint32_t)udp_len + (uint32_t)udp_len;
-      sum = tap_sum_add (sum, frm + uso->pl_off, chunk_len);
-      uint16_t chk = tap_sum_fld (sum);
-      tap_u16_wr (udp + 6, (chk == 0) ? 0xffffU : chk);
     }
+  tap_u16_wr (udp + 6, tap_sum_part (uso->sum_base + (uint32_t)udp_len));
+  tap_seg_vnet_csum (dst_vnet, uso->udp_off, 6);
 
   *dst_len = VNET_HL + uso->pl_off + chunk_len;
   uso->pl_pos += chunk_len;
@@ -2948,11 +2948,20 @@ tap_gso_write_segments (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
 }
 
 static void
-tap_deliver_vnet (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len)
+tap_deliver_vnet (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
+                  bool direct)
 {
   uint8_t gso_t = 0;
   if (!tap_vnet_gso_type (vnet_frame, vnet_len, &gso_t))
     {
+      if (direct)
+        {
+          gro_fls_all (tap_fd);
+          if (!tap_write_all (tap_fd, vnet_frame, vnet_len))
+            atomic_fetch_add_explicit (&g_tap_drop_cnt, 1,
+                                       memory_order_relaxed);
+          return;
+        }
       gro_fed (tap_fd, vnet_frame, vnet_len);
       return;
     }
@@ -3271,8 +3280,8 @@ tap_data_fast_bld_cnt (Cry *cry_ctx, const TapTxPath *tx_path, uint64_t cnt,
   size_t out_len = 0;
   uint8_t *out_ptr = data_bld_zc_cnt (cry_ctx, vnet_frame, vnet_len,
                                       tx_path->rel_f, ADV_PATH_MAX, cnt,
-                                      IS_LLA_VAL (tx_path->tx_lla)
-                                          ? tx_path->tx_lla
+                                      MAC_IS_VAL (tx_path->tx_mac)
+                                          ? tx_path->tx_mac
                                           : NULL,
                                       &out_len);
   if (!out_ptr || out_len == 0)
@@ -3417,20 +3426,20 @@ tap_tx_path_for_key (Rt *rt, const Cfg *cfg, uint64_t now,
   memset (tx_path, 0, sizeof (*tx_path));
   tx_path->is_val = true;
   tx_path->type = RT_NONE;
-  memcpy (tx_path->rt_key, key, 16);
+  memcpy (tx_path->rt_key, key, 6);
 
-  int fp_idx = (int)((tx_path->rt_key[12] ^ tx_path->rt_key[13]
-                      ^ tx_path->rt_key[14] ^ tx_path->rt_key[15])
+  int fp_idx = (int)((tx_path->rt_key[2] ^ tx_path->rt_key[3]
+                      ^ tx_path->rt_key[4] ^ tx_path->rt_key[5])
                      & 0xff);
   if (fast_path[fp_idx].is_val && now <= fast_path[fp_idx].val_ts
-      && memcmp (fast_path[fp_idx].dest_lla, tx_path->rt_key, 16) == 0)
+      && memcmp (fast_path[fp_idx].dest_mac, tx_path->rt_key, 6) == 0)
     {
       *tx_path = fast_path[fp_idx].tx_path;
       return tx_path->type;
     }
   RtDec dec;
   memset (&dec, 0, sizeof (dec));
-  if (memcmp (tx_path->rt_key, cfg->addr, 16) == 0)
+  if (memcmp (tx_path->rt_key, cfg->mac, 6) == 0)
     {
       dec.type = RT_NONE;
     }
@@ -3456,13 +3465,13 @@ tap_tx_path_for_key (Rt *rt, const Cfg *cfg, uint64_t now,
     {
       memcpy (tx_path->tx_ip, dec.dir.ip, 16);
       tx_path->tx_port = dec.dir.port;
-      memcpy (tx_path->tx_lla, tx_path->rt_key, 16);
+      memcpy (tx_path->tx_mac, tx_path->rt_key, 6);
     }
   else if (dec.type == RT_VP)
     {
       uint8_t gw_ip[16];
       uint16_t gw_port = 0;
-      if (!rt_gw_fnd (rt, cfg->addr, !cfg->p2p, gw_ip, &gw_port))
+      if (!rt_gw_fnd (rt, cfg->mac, !cfg->p2p, gw_ip, &gw_port))
         {
           tx_path->type = RT_NONE;
           return tx_path->type;
@@ -3470,15 +3479,15 @@ tap_tx_path_for_key (Rt *rt, const Cfg *cfg, uint64_t now,
       memcpy (tx_path->tx_ip, gw_ip, 16);
       tx_path->tx_port = gw_port;
       tx_path->rel_f = 1;
-      (void)rt_ep_peer_lla (rt, tx_path->tx_ip, tx_path->tx_port,
-                            tx_path->tx_lla);
+      (void)rt_ep_peer_mac (rt, tx_path->tx_ip, tx_path->tx_port,
+                            tx_path->tx_mac);
     }
   else if (dec.type == RT_REL)
     {
       memcpy (tx_path->tx_ip, dec.rel.relay_ip, 16);
       tx_path->tx_port = dec.rel.relay_port;
       tx_path->rel_f = 1;
-      memcpy (tx_path->tx_lla, dec.rel.relay_lla, 16);
+      memcpy (tx_path->tx_mac, dec.rel.relay_mac, 6);
     }
   if (tx_path->tx_port == 0)
     {
@@ -3491,7 +3500,7 @@ tap_tx_path_for_key (Rt *rt, const Cfg *cfg, uint64_t now,
   tx_path->vnet_cap = tx_path->use_tcp
                         ? tp_vnet_cap_get ()
                         : tnl_vnet_cap_get (tx_path->pmtu, tx_path->tx_ip);
-  memcpy (fast_path[fp_idx].dest_lla, tx_path->rt_key, 16);
+  memcpy (fast_path[fp_idx].dest_mac, tx_path->rt_key, 6);
   fast_path[fp_idx].tx_path = *tx_path;
   fast_path[fp_idx].val_ts = now + TAP_FP_TTL_MS;
   fast_path[fp_idx].is_val = true;
@@ -3511,7 +3520,7 @@ tap_tx_path_fit (Rt *rt, const Cfg *cfg, uint64_t now, const uint8_t *frame_pkt,
     return false;
 
   uint8_t key[16];
-  if (!rt_key_get (frame_pkt, cfg->addr, key))
+  if (!rt_key_get (frame_pkt, cfg->mac, key))
     {
       if (l_nh_ts && now - *l_nh_ts >= 2000ULL)
         {
@@ -3546,7 +3555,7 @@ tap_rel_pulse (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t now,
         continue;
       if (re->r2d != 0)
         continue;
-      if (memcmp (re->lla, tx_path->rt_key, 16) != 0)
+      if (memcmp (re->mac, tx_path->rt_key, 6) != 0)
         continue;
       if (re->state == RT_DED || re->ep_port == 0)
         continue;
@@ -3590,50 +3599,43 @@ tap_data_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                             vnet_len, frag_bufs, batch_arr, bc, fast_path,
                             l_nh_ts, tx_path, pulse_apply, tx_ack_apply,
                             mss_apply);
-  static const uint8_t z_lla[16] = { 0 };
+  static const uint8_t z_mac[6] = { 0 };
   size_t flood_need = (rt->cnt > 0) ? (size_t)rt->cnt : 1U;
-  if (!loop_arr_rsv ((void **)&tap_run->flood_lla, &tap_run->flood_lla_cap,
-                     flood_need, sizeof (*tap_run->flood_lla)))
+  if (!loop_arr_rsv ((void **)&tap_run->flood_mac, &tap_run->flood_mac_cap,
+                     flood_need, sizeof (*tap_run->flood_mac)))
     return false;
-  uint8_t (*uniq_lla)[16] = tap_run->flood_lla;
+  uint8_t (*uniq_mac)[6] = tap_run->flood_mac;
   int u_cnt = 0;
   for (uint32_t ri = 0; ri < rt->cnt; ri++)
     {
       Re *re = &rt->re_arr[ri];
       if (re->state != RT_ACT)
         continue;
-      if (memcmp (re->lla, z_lla, 16) == 0)
+      if (memcmp (re->mac, z_mac, 6) == 0)
         continue;
-      if (memcmp (re->lla, cfg->addr, 16) == 0)
+      if (memcmp (re->mac, cfg->mac, 6) == 0)
         continue;
       bool is_dup = false;
       for (int u = 0; u < u_cnt; u++)
         {
-          if (memcmp (uniq_lla[u], re->lla, 16) == 0)
+          if (memcmp (uniq_mac[u], re->mac, 6) == 0)
             {
               is_dup = true;
               break;
             }
         }
       if (!is_dup)
-        memcpy (uniq_lla[u_cnt++], re->lla, 16);
+        memcpy (uniq_mac[u_cnt++], re->mac, 6);
     }
   for (int u = 0; u < u_cnt; u++)
     {
       TapTxPath path;
-      if (tap_tx_path_for_key (rt, cfg, now, uniq_lla[u], fast_path,
+      if (tap_tx_path_for_key (rt, cfg, now, uniq_mac[u], fast_path,
                                &path)
           == RT_NONE)
         continue;
       uint8_t *copy = tap_run->flood_frm[0] + TAP_HR;
       memcpy (copy, vnet_frame, vnet_len);
-      uint8_t *copy_dst = copy + VNET_HL;
-      copy_dst[0] = 0x02;
-      copy_dst[1] = 0x00;
-      copy_dst[2] = uniq_lla[u][12];
-      copy_dst[3] = uniq_lla[u][13];
-      copy_dst[4] = uniq_lla[u][14];
-      copy_dst[5] = uniq_lla[u][15];
       int bc0 = *bc;
       if (!tap_data_tx_uni (udp, cry_ctx, rt, cfg, sid, now, copy, vnet_len,
                             frag_bufs, batch_arr, bc, fast_path, l_nh_ts,
@@ -3673,7 +3675,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     }
   if (tx_path_lcl.type == RT_NONE)
     {
-      if (!lla_is_z (tx_path_lcl.rt_key))
+      if (!mac_is_z (tx_path_lcl.rt_key))
         fwd_noroute_note (tx_path_lcl.rt_key);
       return true;
     }
@@ -3681,7 +3683,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
   const uint8_t *tx_ip = tx_path_lcl.tx_ip;
   uint16_t tx_port = tx_path_lcl.tx_port;
   uint8_t rel_f = tx_path_lcl.rel_f;
-  const uint8_t *rel_dst_lla = (rel_f != 0) ? tx_path_lcl.rt_key : NULL;
+  const uint8_t *rel_dst_mac = (rel_f != 0) ? tx_path_lcl.rt_key : NULL;
   uint16_t pmtu = tx_path_lcl.pmtu;
   uint16_t max_vnet = tx_path_lcl.vnet_cap;
   size_t l3_off = ETH_HLEN;
@@ -3717,7 +3719,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                    "main: physical mtu %u too small for tunnel overhead %u\n",
                    (unsigned)pmtu,
                    (unsigned)(oip_oh + 8U + PKT_HDR_SZ + sizeof (FragHdr)
-                              + ((rel_f != 0) ? 4U : 0U)));
+                              + ((rel_f != 0) ? 6U : 0U)));
           l_cr_ts = now;
         }
       return true;
@@ -3733,7 +3735,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       size_t out_len;
       uint8_t *out_ptr
           = data_bld_zc (cry_ctx, vnet_frame, vnet_len, rel_f, ADV_PATH_MAX,
-                         IS_LLA_VAL (tx_path_lcl.tx_lla) ? tx_path_lcl.tx_lla
+                         MAC_IS_VAL (tx_path_lcl.tx_mac) ? tx_path_lcl.tx_mac
                                                          : NULL,
                          &out_len);
       if (!out_ptr || out_len == 0)
@@ -3774,9 +3776,6 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       uint32_t msg_id = g_frag_mid++;
       if (g_frag_mid == 0)
         g_frag_mid = 1;
-      uint8_t rel_dst_tail[4] = { 0 };
-      if (rel_f != 0 && rel_dst_lla != NULL)
-        memcpy (rel_dst_tail, rel_dst_lla + 12, 4);
       size_t off = 0;
       while (off < vnet_len)
         {
@@ -3793,15 +3792,15 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
             return false;
           uint8_t *chunk_dst1
               = frag_bufs[tx_path_lcl.use_tcp ? 0 : *bc] + TAP_HR + PKT_HDR_SZ
-                                + sizeof (FragHdr) + ((rel_f != 0) ? 4U : 0U);
+                                + sizeof (FragHdr) + ((rel_f != 0) ? 6U : 0U);
           memcpy (chunk_dst1, vnet_frame + off, chunk_len);
           size_t out_len = 0;
           bool mf = (off + chunk_len) < vnet_len;
           uint8_t *out_ptr = frag_bld_zc (cry_ctx, chunk_dst1, chunk_len, msg_id,
                                           off, mf, rel_f,
-                                          (rel_f != 0) ? rel_dst_tail : NULL, ADV_PATH_MAX,
-                                          IS_LLA_VAL (tx_path_lcl.tx_lla)
-                                              ? tx_path_lcl.tx_lla
+                                          (rel_f != 0) ? rel_dst_mac : NULL, ADV_PATH_MAX,
+                                          MAC_IS_VAL (tx_path_lcl.tx_mac)
+                                              ? tx_path_lcl.tx_mac
                                               : NULL,
                                           &out_len);
           if (!out_ptr || out_len == 0)
@@ -3850,19 +3849,10 @@ tap_pkt_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
 {
   uint8_t *frame_pkt = vnet_frame + VNET_HL;
   size_t frame_len = vnet_len - VNET_HL;
-  FRes result;
-  tap_f_proc (frame_pkt, frame_len, cfg->addr, &result);
-  if (result.res_type == FRAME_NS_INT)
-    {
-      uint8_t z_vnet[VNET_HL] = { 0 };
-      struct iovec iov[2]
-          = { { .iov_base = z_vnet, .iov_len = VNET_HL },
-              { .iov_base = result.na_frame, .iov_len = result.na_len } };
-      if (writev (tap_fd, iov, 2) < 0)
-        perror ("loop: writev(tap) failed");
-      return true;
-    }
-  if (result.res_type != FRAME_DAT)
+  (void)tap_fd;
+  if (frame_len < ETH_HLEN)
+    return true;
+  if (memcmp (frame_pkt + 6, cfg->mac, 6) != 0)
     return true;
   return tap_data_tx (udp, cry_ctx, rt, cfg, sid, now, vnet_frame, vnet_len,
                       frag_bufs, batch_arr, bc, fast_path, l_nh_ts, NULL, true,
@@ -3926,7 +3916,7 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                              false))
         return false;
       seg_i++;
-      if (seg_i >= TAP_TSO_PAR_MAX)
+      if (seg_i >= 16)
         {
           if (!tap_batch_fls (udp, tap_run->batch_arr, &tap_run->bc,
                               fls_msg))
@@ -4029,7 +4019,7 @@ on_tap (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
     {
       bool hit_eagain = false;
       int rd_cnt = 0;
-      for (int i = 0; i < BATCH_MAX; i++)
+      for (int i = 0; i < TAP_RING_MAX; i++)
         {
           if (udp_w_want (udp))
             break;
@@ -4054,7 +4044,7 @@ on_tap (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
       if (!tap_frame_flush (udp))
         break;
       if (rd_cnt < 0 || udp_w_want (udp) || tp_tx_pending () || hit_eagain
-          || rd_cnt < BATCH_MAX)
+          || rd_cnt < TAP_RING_MAX)
         break;
     }
 }
@@ -4088,17 +4078,17 @@ pong_bld_any (Cry *cry_ctx, const Cfg *cfg, uint64_t req_ts, uint64_t sid,
 {
   size_t len = 0;
   if (cry_ctx->auth_ibs)
-    ibs_pong_bld (cry_ctx, cfg->addr, cfg->port, req_ts, sid, ts, prb_tok,
-                  cfg->addr, buf, &len);
+    ibs_pong_bld (cry_ctx, cfg->mac, cfg->port, req_ts, sid, ts, prb_tok,
+                  buf, &len);
   else
-    pong_bld (cry_ctx, cfg->addr, cfg->port, req_ts, sid, ts, prb_tok, buf,
+    pong_bld (cry_ctx, cfg->mac, cfg->port, req_ts, sid, ts, prb_tok, buf,
               &len);
   return len;
 }
 
 static void
 on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16],
-               uint16_t udp_src_port, const uint8_t dec_peer_lla[16],
+               uint16_t udp_src_port, const uint8_t dec_peer_mac[6],
                size_t pkt_len, const PktHdr *hdr, uint8_t *pt, size_t pt_len,
                uint64_t ts)
 {
@@ -4118,26 +4108,26 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
   bool has_src = rx_src_ep_get (tp_src, udp_src_ip, udp_src_port, src_ip,
                                 &src_port);
   uint8_t src_tp_mask = (tp_src && tp_src->is_tcp) ? TP_MASK_TCP : TP_MASK_UDP;
-  uint8_t src_peer_lla[16] = { 0 };
+  uint8_t src_peer_mac[6] = { 0 };
   bool has_src_peer = false;
   if (ctx->has_id)
     {
-      memcpy (src_peer_lla, ctx->id_lla, 16);
+      memcpy (src_peer_mac, ctx->id_mac, 6);
       has_src_peer = true;
     }
-  else if (tp_src && tp_src->is_tcp && IS_LLA_VAL (tp_src->peer_lla))
+  else if (tp_src && tp_src->is_tcp && MAC_IS_VAL (tp_src->peer_mac))
     {
-      memcpy (src_peer_lla, tp_src->peer_lla, 16);
+      memcpy (src_peer_mac, tp_src->peer_mac, 6);
       has_src_peer = true;
     }
-  else if (dec_peer_lla && IS_LLA_VAL (dec_peer_lla))
+  else if (dec_peer_mac && MAC_IS_VAL (dec_peer_mac))
     {
-      memcpy (src_peer_lla, dec_peer_lla, 16);
+      memcpy (src_peer_mac, dec_peer_mac, 6);
       has_src_peer = true;
     }
   else if (has_src)
     {
-      has_src_peer = rt_ep_peer_lla (rt, src_ip, src_port, src_peer_lla);
+      has_src_peer = rt_ep_peer_mac (rt, src_ip, src_port, src_peer_mac);
     }
 
   if (ctx->adm && cry_ctx->auth_ibs && !ctx->has_id && hdr->rel_f == 0
@@ -4158,14 +4148,14 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         {
           const uint8_t *id = NULL;
           bool has_idv = false;
-          if (tp_src && tp_src->is_tcp && IS_LLA_VAL (tp_src->peer_lla))
+          if (tp_src && tp_src->is_tcp && MAC_IS_VAL (tp_src->peer_mac))
             {
-              id = tp_src->peer_lla;
+              id = tp_src->peer_mac;
               has_idv = true;
             }
-          else if (dec_peer_lla && IS_LLA_VAL (dec_peer_lla))
+          else if (dec_peer_mac && MAC_IS_VAL (dec_peer_mac))
             {
-              id = dec_peer_lla;
+              id = dec_peer_mac;
               has_idv = true;
             }
           admit = adm_judge_aead (ctx->adm, rt, cfg, id, has_idv,
@@ -4176,11 +4166,11 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         admit = true;
       if (!admit)
         return;
-      if (out.has_lla)
+      if (out.has_mac)
         {
-          memcpy (src_peer_lla, out.lla, 16);
+          memcpy (src_peer_mac, out.mac, 6);
           has_src_peer = true;
-          memcpy (ctx->id_lla, out.lla, 16);
+          memcpy (ctx->id_mac, out.mac, 6);
           ctx->has_id = true;
         }
     }
@@ -4195,19 +4185,19 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
       if (hdr->rel_f == 0)
         {
           const uint8_t *frame = pt + VNET_HL;
-          uint8_t src_lla[16] = { 0 };
+          uint8_t src_mac[6] = { 0 };
           bool has_frame_src
-              = mesh_src_lla_from_frame (frame, cfg->addr, src_lla);
+              = mesh_src_mac_from_frame (frame, cfg->mac, src_mac);
           if (has_src && rt_dat_upd (rt, src_ip, src_port, ts))
             {
-              if (has_frame_src && memcmp (src_lla, cfg->addr, 16) != 0
+              if (has_frame_src && memcmp (src_mac, cfg->mac, 6) != 0
                   && cfg->p2p && cry_ctx->auth_ibs)
-                adm_evidence (ctx->adm, cfg, src_lla, src_ip, src_port);
-              else if (has_frame_src && memcmp (src_lla, cfg->addr, 16) != 0
+                adm_evidence (ctx->adm, cfg, src_mac, src_ip, src_port);
+              else if (has_frame_src && memcmp (src_mac, cfg->mac, 6) != 0
                        && cfg->p2p)
-                rt_ep_upd (rt, src_lla, src_ip, src_port, src_tp_mask, ts);
+                rt_ep_upd (rt, src_mac, src_ip, src_port, src_tp_mask, ts);
             }
-          tap_deliver_vnet (tap_fd, pt, pt_len);
+          tap_deliver_vnet (tap_fd, pt, pt_len, ctx->direct);
           return;
         }
       if (hdr->hop_c <= 1)
@@ -4217,20 +4207,20 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
                    "routing: drop: ttl expired, routing loop detected\n");
           return;
         }
-      uint8_t dest_lla[16] = { 0 };
+      uint8_t dest_mac[6] = { 0 };
       const uint8_t *frame = pt + VNET_HL;
-      if (!mesh_dst_lla_from_frame (frame, cfg->addr, dest_lla))
+      if (!mesh_dst_mac_from_frame (frame, cfg->mac, dest_mac))
         {
           rt->bad_drop_cnt++;
           return;
         }
-      if (memcmp (dest_lla, cfg->addr, 16) == 0)
+      if (memcmp (dest_mac, cfg->mac, 6) == 0)
         {
-          tap_deliver_vnet (tap_fd, pt, pt_len);
+          tap_deliver_vnet (tap_fd, pt, pt_len, ctx->direct);
         }
       else if (has_src)
         {
-          rel_fwd_dat (udp, cry_ctx, rt, cfg, dest_lla, pt, pt_len,
+          rel_fwd_dat (udp, cry_ctx, rt, cfg, dest_mac, pt, pt_len,
                        (uint8_t)(hdr->hop_c - 1), ts, src_ip, src_port);
         }
       return;
@@ -4245,10 +4235,10 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
       {
         const uint8_t *payload = pt;
         size_t payload_len = pt_len;
-        uint8_t dest_lla[16] = { 0 };
+        uint8_t dest_mac[6] = { 0 };
         if (hdr->rel_f != 0)
           {
-            if (payload_len < 4 + sizeof (FragHdr))
+            if (payload_len < 6 + sizeof (FragHdr))
               {
                 rt->bad_drop_cnt++;
                 break;
@@ -4260,10 +4250,9 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
                          "routing: drop: ttl expired, routing loop detected\n");
                 break;
               }
-            memcpy (dest_lla, cfg->addr, 16);
-            memcpy (dest_lla + 12, payload, 4);
-            payload += 4;
-            payload_len -= 4;
+            memcpy (dest_mac, payload, 6);
+            payload += 6;
+            payload_len -= 6;
           }
         if (payload_len < sizeof (FragHdr))
           {
@@ -4281,10 +4270,10 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         bool mf = (off_mf & FRAG_MF_MASK) != 0;
         const uint8_t *chunk = payload + sizeof (FragHdr);
         size_t chunk_len = payload_len - sizeof (FragHdr);
-        if (hdr->rel_f != 0 && memcmp (dest_lla, cfg->addr, 16) != 0)
+        if (hdr->rel_f != 0 && memcmp (dest_mac, cfg->mac, 6) != 0)
           {
             if (has_src)
-              relay_fwd_frag (udp, cry_ctx, rt, cfg, dest_lla, msg_id, frag_off,
+              relay_fwd_frag (udp, cry_ctx, rt, cfg, dest_mac, msg_id, frag_off,
                               mf, chunk, chunk_len,
                               (uint8_t)(hdr->hop_c - 1), ts, src_ip, src_port);
             break;
@@ -4308,22 +4297,22 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
             break;
           }
         const uint8_t *frame = full_l3 + VNET_HL;
-        uint8_t src_lla[16] = { 0 };
+        uint8_t src_mac[6] = { 0 };
         bool has_frame_src
-            = mesh_src_lla_from_frame (frame, cfg->addr, src_lla);
+            = mesh_src_mac_from_frame (frame, cfg->mac, src_mac);
         if (hdr->rel_f == 0)
           {
             if (rt_dat_upd (rt, src_ip, src_port, ts))
               {
-                if (has_frame_src && memcmp (src_lla, cfg->addr, 16) != 0
+                if (has_frame_src && memcmp (src_mac, cfg->mac, 6) != 0
                     && cfg->p2p && cry_ctx->auth_ibs)
-                  adm_evidence (ctx->adm, cfg, src_lla, src_ip, src_port);
+                  adm_evidence (ctx->adm, cfg, src_mac, src_ip, src_port);
                 else if (has_frame_src
-                         && memcmp (src_lla, cfg->addr, 16) != 0 && cfg->p2p)
-                  rt_ep_upd (rt, src_lla, src_ip, src_port, src_tp_mask, ts);
+                         && memcmp (src_mac, cfg->mac, 6) != 0 && cfg->p2p)
+                  rt_ep_upd (rt, src_mac, src_ip, src_port, src_tp_mask, ts);
               }
           }
-        tap_deliver_vnet (tap_fd, full_l3, full_len);
+        tap_deliver_vnet (tap_fd, full_l3, full_len, ctx->direct);
         break;
       }
     case PT_MTU_PRB:
@@ -4340,7 +4329,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         static uint8_t ack_buf[UDP_PL_MAX];
         size_t ack_len = 0;
         mtu_ack_bld (cry_ctx, probe_id, probe_mtu,
-                     has_src_peer ? src_peer_lla : NULL, ack_buf, &ack_len);
+                     has_src_peer ? src_peer_mac : NULL, ack_buf, &ack_len);
         for (uint32_t ack = 0; ack < RT_PRB_BST; ack++)
           {
             if (!ctrl_send (udp, rt, cfg, tp_src, src_ip, src_port, ack_buf,
@@ -4385,8 +4374,8 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         uint64_t req_ts = 0;
         uint64_t peer_sid = 0;
         uint64_t prb_tok = 0;
-        uint8_t peer_lla[16];
-        if (on_ping (pt, pt_len, &req_ts, &peer_sid, peer_lla, NULL,
+        uint8_t peer_mac[6];
+        if (on_ping (pt, pt_len, &req_ts, &peer_sid, peer_mac, NULL,
                      &prb_tok)
             != 0)
           {
@@ -4396,7 +4385,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         uint64_t pong_wts = wall_ts ();
         const uint8_t *peer_pk = on_ping_kx (pt, pt_len);
         if (peer_pk && !cry_ctx->auth_ibs)
-          (void)cry_peer_rekey (cry_ctx, cfg->addr, peer_lla, peer_pk);
+          (void)cry_peer_rekey (cry_ctx, cfg->mac, peer_mac, peer_pk);
         if (tp_src && tp_src->is_tcp && prb_tok != 0)
           {
             static uint8_t pong_buf[UDP_PL_MAX];
@@ -4406,13 +4395,13 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
                 uint8_t pl[PONG_PL_SZ];
                 pl_u64_wr (pl, req_ts);
                 pl_u64_wr (pl + 8, sid);
-                memcpy (pl + 16, cfg->addr, 16);
-                pl_u16_wr (pl + 32, cfg->port);
-                pl_u64_wr (pl + 34, pong_wts);
-                pl_u64_wr (pl + 42, prb_tok);
+                memcpy (pl + 16, cfg->mac, 6);
+                pl_u16_wr (pl + 22, cfg->port);
+                pl_u64_wr (pl + 24, pong_wts);
+                pl_u64_wr (pl + 32, prb_tok);
                 uint8_t phdr[PKT_CH_SZ];
                 hdr_bld (PT_PONG, 0, 32, phdr);
-                pkt_enc_to (cry_ctx, peer_lla, phdr, pl, sizeof (pl),
+                pkt_enc_to (cry_ctx, peer_mac, phdr, pl, sizeof (pl),
                             pong_buf, &pong_len);
               }
             else
@@ -4427,15 +4416,15 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         if (!cry_ctx->auth_ibs)
           {
             {
-              Re *sre = rt_dir_ent (rt, peer_lla);
+              Re *sre = rt_dir_ent (rt, peer_mac);
               if (sre && peer_sid != 0 && sre->sid != peer_sid)
-                rt_adm_sess (rt, peer_lla, peer_sid, ts);
+                rt_adm_sess (rt, peer_mac, peer_sid, ts);
             }
             if (hdr->rel_f == 0 && has_src)
-              rt_ep_upd (rt, peer_lla, src_ip, src_port, src_tp_mask, ts);
+              rt_ep_upd (rt, peer_mac, src_ip, src_port, src_tp_mask, ts);
           }
         if (cfg->p2p && hdr->rel_f == 0 && has_src
-            && !p_is_me (rt, cfg->addr, src_ip, src_port))
+            && !p_is_me (rt, cfg->mac, src_ip, src_port))
           pp_add (pool, src_ip, src_port, ts, true);
         static uint8_t pong_buf[UDP_PL_MAX];
         size_t pong_len = pong_bld_any (cry_ctx, cfg, req_ts, sid, pong_wts,
@@ -4452,8 +4441,8 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         uint64_t peer_sid = 0;
         uint64_t peer_rx_ts = 0;
         uint64_t prb_tok = 0;
-        uint8_t peer_lla[16];
-        if (on_pong (pt, pt_len, &req_ts, &peer_sid, peer_lla, NULL,
+        uint8_t peer_mac[6];
+        if (on_pong (pt, pt_len, &req_ts, &peer_sid, peer_mac, NULL,
                      &peer_rx_ts, &prb_tok)
             != 0)
           {
@@ -4462,16 +4451,16 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
           }
         const uint8_t *peer_pk = on_pong_kx (pt, pt_len);
         if (peer_pk && !cry_ctx->auth_ibs)
-          (void)cry_peer_rekey (cry_ctx, cfg->addr, peer_lla, peer_pk);
+          (void)cry_peer_rekey (cry_ctx, cfg->mac, peer_mac, peer_pk);
         if (!cry_ctx->auth_ibs)
           {
             {
-              Re *sre = rt_dir_ent (rt, peer_lla);
+              Re *sre = rt_dir_ent (rt, peer_mac);
               if (sre && peer_sid != 0 && sre->sid != peer_sid)
-                rt_adm_sess (rt, peer_lla, peer_sid, ts);
+                rt_adm_sess (rt, peer_mac, peer_sid, ts);
             }
             if (hdr->rel_f == 0 && has_src)
-              rt_ep_upd (rt, peer_lla, src_ip, src_port, src_tp_mask, ts);
+              rt_ep_upd (rt, peer_mac, src_ip, src_port, src_tp_mask, ts);
           }
         uint64_t wnow = wall_ts ();
         uint32_t rtt = (uint32_t)(wnow >= req_ts ? (wnow - req_ts) : 0);
@@ -4480,16 +4469,16 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         bool has_fwd = peer_rx_ts != 0;
         int64_t fwd_obs
             = has_fwd ? (int64_t)peer_rx_ts - (int64_t)req_ts : 0;
-        if (!rt_ping_sample_upd (rt, peer_lla, prb_tok, rtt, fwd_obs,
+        if (!rt_ping_sample_upd (rt, peer_mac, prb_tok, rtt, fwd_obs,
                                  has_fwd,
                                  (hdr->rel_f == 0 && has_src) ? src_ip
                                                               : NULL,
                                  src_port, ts)
             && has_src)
-          rt_rtt_upd (rt, peer_lla, src_ip, src_port, rtt, fwd_obs,
+          rt_rtt_upd (rt, peer_mac, src_ip, src_port, rtt, fwd_obs,
                       has_fwd, ts, true);
         if (cfg->p2p && hdr->rel_f == 0 && has_src
-            && !p_is_me (rt, cfg->addr, src_ip, src_port))
+            && !p_is_me (rt, cfg->mac, src_ip, src_port))
           pp_add (pool, src_ip, src_port, ts, true);
         break;
       }
@@ -4498,7 +4487,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         if (!has_src || !has_src_peer)
           break;
         uint32_t ack_seq = 0;
-        int arc = adv_on_upd (ctx->adv, src_peer_lla, pt, pt_len, &ack_seq);
+        int arc = adv_on_upd (ctx->adv, src_peer_mac, pt, pt_len, &ack_seq);
         if (arc < 0)
           {
             rt->bad_drop_cnt++;
@@ -4507,13 +4496,13 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         if (arc == 0)
           {
             bool is_mod = false;
-            adv_import (pt + 4, pt_len - 4, src_ip, src_port, src_peer_lla,
-                    cfg->addr, rt, pool, cfg->p2p, ts, &is_mod);
+            adv_import (pt + 4, pt_len - 4, src_ip, src_port, src_peer_mac,
+                    cfg->mac, rt, pool, cfg->p2p, ts, &is_mod);
           }
         {
           static uint8_t ack_buf[UDP_PL_MAX];
           size_t ack_len = 0;
-          adv_ack_bld (cry_ctx, ack_seq, src_peer_lla, ack_buf, &ack_len);
+          adv_ack_bld (cry_ctx, ack_seq, src_peer_mac, ack_buf, &ack_len);
           if (ack_len > 0
               && ctrl_send (udp, rt, cfg, tp_src, src_ip, src_port, ack_buf,
                             ack_len))
@@ -4525,13 +4514,13 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
       {
         if (!has_src_peer)
           break;
-        adv_on_ack (ctx->adv, src_peer_lla, pt, pt_len, ts);
+        adv_on_ack (ctx->adv, src_peer_mac, pt, pt_len, ts);
         break;
       }
     case PT_HP:
       {
         if (cfg->p2p)
-          on_hp (pt, pt_len, cry_ctx, udp, rt, cfg, cfg->addr, sid, ts);
+          on_hp (pt, pt_len, cry_ctx, udp, rt, cfg, cfg->mac, sid, ts);
         break;
       }
     default:
@@ -4573,11 +4562,11 @@ on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src, void *arg)
   uint8_t *pt = NULL;
   size_t pt_len = 0;
   bool used_psk = false;
-  uint8_t dec_peer_lla[16] = { 0 };
+  uint8_t dec_peer_mac[6] = { 0 };
   int aead_fail = 0;
-  if (pkt_dec_from (ctx->cry_ctx, src && src->is_tcp ? src->peer_lla : NULL,
+  if (pkt_dec_from (ctx->cry_ctx, src && src->is_tcp ? src->peer_mac : NULL,
                     (uint8_t *)frame, len, pt_buf, sizeof (pt_buf), &hdr, &pt,
-                    &pt_len, &used_psk, dec_peer_lla, &aead_fail)
+                    &pt_len, &used_psk, dec_peer_mac, &aead_fail)
       != 0)
     {
       if (ctx->rt)
@@ -4618,7 +4607,7 @@ on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src, void *arg)
           last_ack_ts = ts;
         }
     }
-  on_rx_dec_pkt (ctx, src, NULL, 0, dec_peer_lla, len, &hdr, pt, pt_len, ts);
+  on_rx_dec_pkt (ctx, src, NULL, 0, dec_peer_mac, len, &hdr, pt, pt_len, ts);
   return true;
 }
 
@@ -4644,9 +4633,10 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                     .pool = pool,
                     .adv = adv,
                     .adm = adm_glob () };
-  int rc = udp_rx_pkt_arr (udp, pkt_arr, BATCH_MAX);
+  int rc = udp_rx_pkt_arr (udp, pkt_arr, 64);
   if (rc <= 0)
     return;
+  ctx.direct = (rc == 1);
   adm_seed_once (cry_ctx, rt, cfg, pool);
   udp_dec_run (cry_ctx, rt, pkt_arr, dec_arr, rc);
   uint64_t ts = sys_ts ();
@@ -4732,9 +4722,9 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
               rt->ibs_drop_cnt++;
               continue;
             }
-          if (out.has_lla)
+          if (out.has_mac)
             {
-              memcpy (ctx.id_lla, out.lla, 16);
+              memcpy (ctx.id_mac, out.mac, 6);
               ctx.has_id = true;
             }
         }
@@ -4748,7 +4738,7 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
         }
 
       on_rx_dec_pkt (&ctx, NULL, src_ip, src_port,
-                     dec_arr[i].has_peer_lla ? dec_arr[i].peer_lla : NULL,
+                     dec_arr[i].has_peer_mac ? dec_arr[i].peer_mac : NULL,
                      pkt_len, hdr, pt, pt_len, ts);
     }
   gro_fls_all (tap_fd);
@@ -4799,17 +4789,17 @@ on_tmr (int timer_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
   if (rt->loc_last_ts == 0 || ts < rt->loc_last_ts
       || (ts - rt->loc_last_ts) >= ((uint64_t)UPD_TK * 1000ULL))
     {
-      rt_loc_add (rt, cfg->addr, act_port, cfg->tp_mask, ts);
+      rt_loc_add (rt, cfg->mac, act_port, cfg->tp_mask, ts);
       rt->loc_last_ts = ts;
     }
   rt_prn_st (rt, cfg, ts);
   rt_src_gc (rt, ts);
   pp_gc (pool, ts);
   {
-    static const uint8_t z_lla[16] = { 0 };
+    static const uint8_t z_mac[6] = { 0 };
     for (int i = 0; i < pool->cnt; i++)
       {
-        rt_ep_upd (rt, z_lla, pool->re_arr[i].ip, pool->re_arr[i].port, 0, ts);
+        rt_ep_upd (rt, z_mac, pool->re_arr[i].ip, pool->re_arr[i].port, 0, ts);
       }
   }
   for (uint32_t i = 0; i < rt->cnt; i++)
@@ -4817,12 +4807,12 @@ on_tmr (int timer_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
       Re *re = &rt->re_arr[i];
       if (re->r2d != 0)
         continue;
-      if (memcmp (re->lla, cfg->addr, 16) == 0)
+      if (memcmp (re->mac, cfg->mac, 6) == 0)
         continue;
       if (!cfg->p2p && !re->is_static)
         continue;
 
-      bool is_unmapped = lla_is_z (re->lla);
+      bool is_unmapped = mac_is_z (re->mac);
       bool needs_probe = is_unmapped || re->state == RT_PND
                          || re->rt_m >= RT_F_INF || rt_fwd_unp (re, ts);
       if (needs_probe)
@@ -4864,11 +4854,11 @@ on_tmr (int timer_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
           size_t t_pl_len
               = (prb_mtu > prb_u_oh) ? (size_t)(prb_mtu - prb_u_oh)
                                      : (size_t)PKT_HDR_SZ;
-          uint8_t prb_lla[16] = { 0 };
-          bool has_prb_lla
-              = rt_ep_peer_lla (rt, prb_re.ep_ip, prb_re.ep_port, prb_lla);
+          uint8_t prb_mac[6] = { 0 };
+          bool has_prb_mac
+              = rt_ep_peer_mac (rt, prb_re.ep_ip, prb_re.ep_port, prb_mac);
           mtu_prb_bld (cry_ctx, probe_id, prb_mtu, t_pl_len,
-                       has_prb_lla ? prb_lla : NULL, prb_buf, &probe_len);
+                       has_prb_mac ? prb_mac : NULL, prb_buf, &probe_len);
           if (tp_send_ctrl (udp, rt, cfg, prb_re.ep_ip, prb_re.ep_port,
                             prb_buf, probe_len))
             rt_tx_ack (rt, prb_re.ep_ip, prb_re.ep_port, ts);
@@ -4962,7 +4952,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
     }                                                                          \
   while (0)
   int um_cnt = 0;
-  uint8_t z_lla[16] = { 0 };
+  uint8_t z_mac[6] = { 0 };
   uint64_t now = sys_ts ();
   uint64_t up_ms = (rt->boot_ts > 0 && now > rt->boot_ts) ? (now - rt->boot_ts)
                                                            : 0;
@@ -4985,7 +4975,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
 
   {
     char addr_str[INET6_ADDRSTRLEN] = { 0 };
-    (void)inet_ntop (AF_INET6, cfg->addr, addr_str, sizeof (addr_str));
+    fmt_mac (addr_str, sizeof (addr_str), cfg->mac);
     const char *tp_str = cfg->tp_mask == (TP_MASK_UDP | TP_MASK_TCP)
                              ? "udp+tcp"
                              : (cfg->tp_mask == TP_MASK_UDP   ? "udp"
@@ -4995,7 +4985,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
                          : (cfg->tap_mode == TAP_MODE_PIPE ? "pipe"
                                                            : "auto");
     const TapCaps *caps = tap_caps ();
-    STATUS_PUT ("node: addr=%s port=%u transport=%s tap=%s p2p=%s mtu=%u "
+    STATUS_PUT ("node: mac=%s port=%u transport=%s tap=%s p2p=%s mtu=%u "
                 "up=%llus gso: tcp=%d udp=%d sndbuf=%d txq=%d\n",
                 addr_str, (unsigned)cfg->port, tp_str, tm_str,
                 cfg->p2p ? "on" : "off", (unsigned)cfg->mtu,
@@ -5023,14 +5013,14 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
   for (uint32_t re_idx = 0; re_idx < rt->cnt; re_idx++)
     {
       Re *z_re = &rt->re_arr[re_idx];
-      if (z_re->r2d != 0 || memcmp (z_re->lla, z_lla, 16) != 0
+      if (z_re->r2d != 0 || memcmp (z_re->mac, z_mac, 6) != 0
           || z_re->state == RT_DED)
         continue;
       bool is_mapped = false;
       for (uint32_t map_idx = 0; map_idx < rt->cnt; map_idx++)
         {
           Re *m_re = &rt->re_arr[map_idx];
-          if (m_re->r2d != 0 || memcmp (m_re->lla, z_lla, 16) == 0
+          if (m_re->r2d != 0 || memcmp (m_re->mac, z_mac, 6) == 0
               || m_re->state == RT_DED)
             continue;
           if (memcmp (m_re->ep_ip, z_re->ep_ip, 16) == 0
@@ -5074,8 +5064,8 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
     for (uint32_t li = 0; li < rt->cnt; li++)
       {
         const Re *re = &rt->re_arr[li];
-        if (re->r2d != 0 || re->state != RT_ACT || lla_is_z (re->lla)
-            || memcmp (re->lla, cfg->addr, 16) == 0)
+        if (re->r2d != 0 || re->state != RT_ACT || mac_is_z (re->mac)
+            || memcmp (re->mac, cfg->mac, 6) == 0)
           continue;
         int dup = -1;
         for (int k = 0; k < l_cnt; k++)
@@ -5124,7 +5114,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
           {
             const Re *re = lre[k];
             LRow *lr = &lrows[k];
-            inet_ntop (AF_INET6, re->lla, lr->peer, sizeof (lr->peer));
+            fmt_mac (lr->peer, sizeof (lr->peer), re->mac);
             fmt_ep (lr->ep, sizeof (lr->ep), re->ep_ip, re->ep_port);
             strcpy (lr->st, re->state == RT_ACT   ? "active"
                             : re->state == RT_PND ? "pending"
@@ -5134,7 +5124,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
               {
                 Adm *adm = adm_glob ();
                 adm_lock (adm);
-                AdmEnt *ae = adm_fnd (adm, re->lla);
+                AdmEnt *ae = adm_fnd (adm, re->mac);
                 if (ae)
                   ast = ae->st;
                 adm_unlock (adm);
@@ -5222,7 +5212,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
   for (int mi = 0; mi < nmap; mi++)
     {
       RtMap *map = maps[mi];
-      if (memcmp (map->lla, cfg->addr, 16) == 0)
+      if (memcmp (map->mac, cfg->mac, 6) == 0)
         continue;
       Pth *sel = rt_map_pick (rt, map, cfg->p2p);
       if (sel && sel->state == RT_ACT)
@@ -5231,8 +5221,8 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
       if (sel && sel->state != RT_DED)
         {
           RRow *row = &rows[r_cnt++];
-          inet_ntop (AF_INET6, map->lla, row->dst, sizeof (row->dst));
-          status_row_fill (row, rt, cfg, map->lla, sel);
+          fmt_mac (row->dst, sizeof (row->dst), map->mac);
+          status_row_fill (row, rt, cfg, map->mac, sel);
         }
       int cand_start = r_cnt;
       for (Pth *p = map->paths; p; p = p->next)
@@ -5241,7 +5231,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
             continue;
           RRow *row = &rows[r_cnt++];
           row->dst[0] = '\0';
-          status_row_fill (row, rt, cfg, map->lla, p);
+          status_row_fill (row, rt, cfg, map->mac, p);
         }
       if (r_cnt - cand_start > 1)
         qsort (rows + cand_start, (size_t)(r_cnt - cand_start),
@@ -5349,12 +5339,12 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
         if (e->chal_cnt == 0 && e->drop_ibs == 0 && e->drop_tok == 0
             && e->drop_ckie == 0 && e->drop_state == 0)
           continue;
-        char adm_lla[INET6_ADDRSTRLEN];
-        inet_ntop (AF_INET6, e->lla, adm_lla, sizeof (adm_lla));
+        char adm_mac[INET6_ADDRSTRLEN];
+        fmt_mac (adm_mac, sizeof (adm_mac), e->mac);
         STATUS_PUT ("ctrl: adm_peer=%s sid=%llx chal=%llu drop_ibs=%llu "
                     "drop_tok=%llu drop_ckie=%llu "
                     "drop_state=%llu ep_sw=%llu\n",
-                    adm_lla, (unsigned long long)e->sid,
+                    adm_mac, (unsigned long long)e->sid,
                     (unsigned long long)e->chal_cnt,
                     (unsigned long long)e->drop_ibs,
                     (unsigned long long)e->drop_tok,

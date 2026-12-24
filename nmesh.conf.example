@@ -1,7 +1,11 @@
 [common]
-# The TAP MAC address is 02:00 plus the low 32 bits
-# of this address. Keep the low 32 bits unique.
-address = fe80::1
+mac = 02:00:00:00:00:01
+# Static addresses for the TAP interface, in CIDR
+# form. May be empty and may repeat.
+address = fe80::1/64
+# Identical to the kernel addrgenmode setting.
+# Defaults to eui64.
+addrgenmode = none
 auth = ibs
 ifname = nm0
 port = 49312
@@ -37,10 +41,10 @@ key = correct horse battery staple
 #
 # The master file holds MSK and MPK.
 # The administrator extracts each node's
-# secret key from it with the address
+# secret key from it with the MAC address
 # that node holds in common.
 #
-#   nmesh keygen extract master.txt fe80::2
+#   nmesh keygen extract master.txt 02:00:00:00:00:02
 # The network public key.
 mpk = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f202122232425262728292a2b2c2d2e2f303132333435363738393a3b3c3d3e3f404142434445464748494a4b4c4d4e4f505152535455565758595a5b5c5d5e5f
 # This node's secret key.

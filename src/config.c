@@ -34,6 +34,7 @@ cfg_free (Cfg *cfg)
   free (cfg->tp_pref);
   free (cfg->bogon_arr);
   free (cfg->peer_arr);
+  free (cfg->addr_arr);
   memset (cfg, 0, sizeof (*cfg));
 }
 
@@ -125,6 +126,8 @@ cfg_cpy (Cfg *dst, const Cfg *src)
   dst->bogon_cap = 0;
   dst->peer_arr = NULL;
   dst->peer_cap = 0;
+  dst->addr_arr = NULL;
+  dst->addr_cap = 0;
   if (src->tp_pref_len > 0)
     {
       if (cfg_tp_rsv (dst, src->tp_pref_len) != 0)
@@ -143,6 +146,18 @@ cfg_cpy (Cfg *dst, const Cfg *src)
         }
       memcpy (dst->bogon_arr, src->bogon_arr,
               sizeof (*dst->bogon_arr) * src->bogon_cnt);
+    }
+  if (src->addr_cnt > 0)
+    {
+      dst->addr_arr = malloc (sizeof (*dst->addr_arr) * src->addr_cnt);
+      if (!dst->addr_arr)
+        {
+          cfg_free (dst);
+          return -1;
+        }
+      dst->addr_cap = src->addr_cnt;
+      memcpy (dst->addr_arr, src->addr_arr,
+              sizeof (*dst->addr_arr) * src->addr_cnt);
     }
   if (src->peer_cnt > 0)
     {
@@ -214,6 +229,49 @@ str_to_v6 (const char *s, uint8_t out[16])
       s = buf;
     }
   return inet_pton (AF_INET6, s, out) == 1 ? 0 : -1;
+}
+
+int
+str_to_mac (const char *s, uint8_t out[6])
+{
+  if (!s || strlen (s) != 17)
+    return -1;
+  for (int i = 0; i < 6; i++)
+    {
+      int hi = char_to_hex (s[i * 3]);
+      int lo = char_to_hex (s[i * 3 + 1]);
+      if (hi < 0 || lo < 0)
+        return -1;
+      if (i < 5 && s[i * 3 + 2] != ':')
+        return -1;
+      out[i] = (uint8_t)((hi << 4) | lo);
+    }
+  if (!MAC_IS_VAL (out))
+    return -1;
+  return 0;
+}
+
+static int
+addr_cidr_ok (const char *s)
+{
+  char buf[64];
+  if (!s || strlen (s) >= sizeof (buf))
+    return -1;
+  strcpy (buf, s);
+  char *slash = strchr (buf, '/');
+  if (!slash)
+    return -1;
+  *slash = '\0';
+  unsigned long pfx = 0;
+  if (cfg_u32_prs (slash + 1, &pfx) != 0)
+    return -1;
+  uint8_t ip[16];
+  if (str_to_v6 (buf, ip) == 0)
+    return pfx <= 128 ? 0 : -1;
+  struct in_addr a4;
+  if (inet_pton (AF_INET, buf, &a4) == 1)
+    return pfx <= 32 ? 0 : -1;
+  return -1;
 }
 
 static int
@@ -445,7 +503,7 @@ cfg_u32_prs (const char *v, unsigned long *out)
 }
 
 static const char *const common_keys[] = {
-  "address", "port", "mtu", "default_phys_mtu", "mtu_probe",
+  "mac", "port", "mtu", "default_phys_mtu", "mtu_probe",
   "transport", "ifname", "p2p", "tap_mode", "auth",
 };
 
@@ -477,7 +535,9 @@ key_home (const char *k, const char **sec_name)
 {
   if (key_idx (common_keys, sizeof (common_keys) / sizeof (common_keys[0]),
                k)
-      >= 0)
+      >= 0
+      || strcmp (k, "address") == 0 || strcmp (k, "addrgenmode") == 0
+      || strcmp (k, "peer") == 0 || strcmp (k, "bogon") == 0)
     {
       *sec_name = "common";
       return SEC_COMMON;
@@ -566,6 +626,45 @@ cfg_load (const char *path, Cfg *cfg)
       *sep = '\0';
       char *k = str_trm (l_trm);
       char *v = str_trm (sep + 1);
+      if (sec == SEC_COMMON && strcmp (k, "address") == 0)
+        {
+          if (addr_cidr_ok (v) != 0)
+            {
+              cfg_ln_err (path, line_no, "invalid address: %s", v);
+              goto out;
+            }
+          if (cfg->addr_cnt == cfg->addr_cap)
+            {
+              size_t nc = cfg->addr_cap ? cfg->addr_cap * 2U : 4U;
+              AddrEnt *na = realloc (cfg->addr_arr, sizeof (*na) * nc);
+              if (!na)
+                {
+                  cfg_ln_err (path, line_no, "out of memory");
+                  goto out;
+                }
+              cfg->addr_arr = na;
+              cfg->addr_cap = nc;
+            }
+          strcpy (cfg->addr_arr[cfg->addr_cnt++].cidr, v);
+          continue;
+        }
+      if (sec == SEC_COMMON && strcmp (k, "addrgenmode") == 0)
+        {
+          if (cfg->addrgenmode[0])
+            {
+              cfg_ln_err (path, line_no, "duplicate key: addrgenmode");
+              goto out;
+            }
+          if (strcmp (v, "eui64") != 0 && strcmp (v, "none") != 0
+              && strcmp (v, "stable_secret") != 0
+              && strcmp (v, "random") != 0)
+            {
+              cfg_ln_err (path, line_no, "invalid addrgenmode: %s", v);
+              goto out;
+            }
+          strcpy (cfg->addrgenmode, v);
+          continue;
+        }
       if (sec == SEC_COMMON && strcmp (k, "peer") == 0)
         {
           P p;
@@ -665,11 +764,11 @@ cfg_load (const char *path, Cfg *cfg)
             }
           continue;
         }
-      if (strcmp (k, "address") == 0)
+      if (strcmp (k, "mac") == 0)
         {
-          if (str_to_v6 (v, cfg->addr) != 0)
+          if (str_to_mac (v, cfg->mac) != 0)
             {
-              cfg_ln_err (path, line_no, "invalid address: %s", v);
+              cfg_ln_err (path, line_no, "invalid mac: %s", v);
               goto out;
             }
         }
@@ -808,12 +907,6 @@ cfg_load (const char *path, Cfg *cfg)
     {
       fprintf (stderr, "config: %s: auth = psk requires section [psk]\n",
                path);
-      goto out;
-    }
-  if (cfg->addr[0] != 0xfe || (cfg->addr[1] & 0xc0) != 0x80)
-    {
-      fprintf (stderr,
-               "config: %s: address must be link-local (fe80::/10)\n", path);
       goto out;
     }
   rc = 0;

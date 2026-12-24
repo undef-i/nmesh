@@ -11,7 +11,7 @@ typedef struct Adm Adm;
 
 typedef struct
 {
-  uint8_t lla[16];
+  uint8_t mac[6];
   uint64_t sid;
   uint32_t tx_nxt;
   uint32_t rx_last;
@@ -41,24 +41,24 @@ typedef struct Adv
 
 void adv_init (Adv *a);
 void adv_free (Adv *a);
-AdvSes *adv_ses_get (Adv *a, const uint8_t lla[16], uint64_t sid);
-void adv_ses_drop (Adv *a, const uint8_t lla[16]);
+AdvSes *adv_ses_get (Adv *a, const uint8_t mac[6], uint64_t sid);
+void adv_ses_drop (Adv *a, const uint8_t mac[6]);
 void adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
                uint64_t now, const Adm *adm);
-int adv_on_upd (Adv *a, const uint8_t src_lla[16], const uint8_t *pt,
+int adv_on_upd (Adv *a, const uint8_t src_mac[6], const uint8_t *pt,
                 size_t pt_len, uint32_t *ack_seq);
-int adv_on_ack (Adv *a, const uint8_t src_lla[16], const uint8_t *pt,
+int adv_on_ack (Adv *a, const uint8_t src_mac[6], const uint8_t *pt,
                 size_t pt_len, uint64_t now);
-uint8_t *adv_ack_bld (Cry *s, uint32_t seq, const uint8_t dst_lla[16],
+uint8_t *adv_ack_bld (Cry *s, uint32_t seq, const uint8_t dst_mac[6],
                       uint8_t *buf, size_t *out_len);
 
 size_t adv_ent_ser (uint8_t *dst, const AdvEnt *src);
 int adv_ent_des (AdvEnt *dst, const uint8_t *src, size_t avail);
-uint32_t adv_set_bld (Rt *rt, const uint8_t our_lla[16], bool self_dir_ok,
+uint32_t adv_set_bld (Rt *rt, const uint8_t our_mac[6], bool self_dir_ok,
                       bool dst_no_dir, bool is_p2p,
-                      const uint8_t tgt_lla[16], AdvEnt *out,
+                      const uint8_t tgt_mac[6], AdvEnt *out,
                       uint32_t max_cnt);
 int adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
-                uint16_t src_port, const uint8_t src_lla_hint[16],
-                const uint8_t our_lla[16], Rt *rt, PPool *pool,
+                uint16_t src_port, const uint8_t src_mac_hint[6],
+                const uint8_t our_mac[6], Rt *rt, PPool *pool,
                 bool allow_dir_hint, uint64_t sys_ts, bool *is_mod);

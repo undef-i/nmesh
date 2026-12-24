@@ -60,7 +60,7 @@ typedef enum
 
 typedef struct
 {
-  uint8_t lla[16];
+  uint8_t mac[6];
   uint8_t ep_ip[16];
   uint16_t ep_port;
   uint64_t ver;
@@ -68,7 +68,7 @@ typedef struct
   int32_t adv_m;
   uint8_t adv_loss;
   int32_t rt_m;
-  uint8_t nhop_lla[16];
+  uint8_t nhop_mac[6];
   RtSt state;
   bool is_static;
   uint8_t tp_mask;
@@ -85,7 +85,7 @@ typedef struct
   int64_t fwd_win_min[RT_METRIC_WIN_BINS];
   uint32_t r2d;
   uint8_t path_len;
-  uint32_t path[ADV_PATH_MAX];
+  uint64_t path[ADV_PATH_MAX];
   uint16_t mtu_lkg;
   uint16_t mtu_ukb;
   uint16_t peer_rev_mtu;
@@ -126,7 +126,7 @@ typedef struct Pth
   int32_t adv_m;
   uint8_t adv_loss;
   int32_t rt_m;
-  uint8_t nhop_lla[16];
+  uint8_t nhop_mac[6];
   RtSt state;
   bool is_static;
   uint8_t tp_mask;
@@ -139,7 +139,7 @@ typedef struct Pth
   uint32_t sm_m;
   uint32_t r2d;
   uint8_t path_len;
-  uint32_t path[ADV_PATH_MAX];
+  uint64_t path[ADV_PATH_MAX];
   uint16_t mtu_lkg;
   uint16_t mtu_ukb;
   uint16_t peer_rev_mtu;
@@ -166,7 +166,7 @@ typedef struct Pth
 
 typedef struct RtMap
 {
-  uint8_t lla[16];
+  uint8_t mac[6];
   Pth *paths;
   Pth *sel_dir_pth;
   Pth *sel_rel_pth;
@@ -177,7 +177,7 @@ typedef struct RtMap
 
 typedef struct
 {
-  uint8_t rt_id[16];
+  uint8_t mac[6];
   uint64_t last_ver;
   bool no_dir;
   uint64_t gc_ts;
@@ -207,7 +207,7 @@ typedef struct Rt
   SrcEnt *sources;
   uint32_t src_cnt;
   uint32_t src_cap;
-  uint8_t our_lla[16];
+  uint8_t our_mac[6];
   uint32_t prb_nxt_id;
   uint16_t mtu_ub;
   uint16_t mtu_base;
@@ -267,7 +267,7 @@ typedef struct
     {
       uint8_t relay_ip[16];
       uint16_t relay_port;
-      uint8_t relay_lla[16];
+      uint8_t relay_mac[6];
     } rel;
   };
 } RtDec;
@@ -276,26 +276,26 @@ void rt_init (Rt *t);
 void rt_free (Rt *t);
 int rt_cpy (Rt *dst, const Rt *src);
 void rt_upd (Rt *t, const Re *re, uint64_t sys_ts);
-bool rt_dir_fnd (Rt *t, const uint8_t dst_lla[16], Re *out);
+bool rt_dir_fnd (Rt *t, const uint8_t dst_mac[6], Re *out);
 bool rt_dir_is_sel (Rt *t, const Re *re);
 bool rt_loss_pct_get (const Re *re, uint32_t *out_pct);
 void rt_prb_tx_note (Re *re, uint64_t sys_ts);
 bool rt_ka_due (const Re *re, uint64_t sys_ts);
 bool rt_ka_dead (const Re *re, uint64_t sys_ts);
 bool rt_fwd_unp (const Re *re, uint64_t sys_ts);
-void rt_rtt_upd (Rt *t, const uint8_t peer_lla[16], const uint8_t ip[16],
+void rt_rtt_upd (Rt *t, const uint8_t peer_mac[6], const uint8_t ip[16],
                  uint16_t port, uint32_t rtt_ms, int64_t fwd_obs,
                  bool has_fwd, uint64_t sys_ts, bool live);
-bool rt_ping_sample_upd (Rt *t, const uint8_t peer_lla[16], uint64_t prb_tok,
+bool rt_ping_sample_upd (Rt *t, const uint8_t peer_mac[6], uint64_t prb_tok,
                          uint32_t rtt_ms, int64_t fwd_obs, bool has_fwd,
                          const uint8_t *ep_ip, uint16_t ep_port,
                          uint64_t sys_ts);
-void rt_ep_upd (Rt *t, const uint8_t lla[16], const uint8_t ip[16],
+void rt_ep_upd (Rt *t, const uint8_t mac[6], const uint8_t ip[16],
                 uint16_t port, uint8_t tp_mask, uint64_t sys_ts);
 void rt_rx_ack (Rt *t, const uint8_t ip[16], uint16_t port, uint64_t sys_ts);
 void rt_tx_ack (Rt *t, const uint8_t ip[16], uint16_t port, uint64_t sys_ts);
 bool rt_dat_upd (Rt *t, const uint8_t ip[16], uint16_t port, uint64_t sys_ts);
-RtDec rt_sel (Rt *t, const uint8_t dst_lla[16], bool is_p2p);
+RtDec rt_sel (Rt *t, const uint8_t dst_mac[6], bool is_p2p);
 uint16_t rt_mtu_ub (const Rt *t);
 uint16_t rt_dir_mtu_adv (const Rt *t, const Re *re);
 uint16_t rt_dir_mtu_get (const Rt *t, const Re *re);
@@ -311,7 +311,7 @@ void rt_pmtu_ptb_ep (Rt *t, const uint8_t ip[16], uint16_t port, uint16_t pmtu,
 void rt_mtu_tk (Rt *t, uint64_t sys_ts);
 void rt_pmtu_ub_set (Rt *t, uint16_t mtu);
 void rt_pmtu_base_set (Rt *t, uint16_t mtu);
-void rt_peer_rev_mtu_set (Rt *t, const uint8_t peer_lla[16],
+void rt_peer_rev_mtu_set (Rt *t, const uint8_t peer_mac[6],
                           uint16_t peer_rev_mtu);
 void rt_emsg_hnd (Rt *t, const uint8_t ip[16], uint16_t port,
                   size_t atmpt_plen, uint64_t sys_ts);
@@ -321,23 +321,23 @@ Pth *rt_map_pick (Rt *t, RtMap *re, bool is_p2p);
 int32_t rt_pth_metric (Rt *t, const Pth *pth);
 void rt_prn_st (Rt *t, const Cfg *cfg, uint64_t sys_ts);
 void rt_src_gc (Rt *t, uint64_t sys_ts);
-void rt_src_upd_auth (Rt *t, const uint8_t rt_id[16],
+void rt_src_upd_auth (Rt *t, const uint8_t mac[6],
                       uint64_t ver, bool no_dir,
                       bool can_clear_no_dir, uint64_t sys_ts);
-bool rt_src_no_dir (const Rt *t, const uint8_t rt_id[16]);
-bool rt_src_no_dir_known (const Rt *t, const uint8_t rt_id[16],
+bool rt_src_no_dir (const Rt *t, const uint8_t mac[6]);
+bool rt_src_no_dir_known (const Rt *t, const uint8_t mac[6],
                           bool *out_no_dir);
 uint8_t rt_ep_tp_mask (const Rt *t, const uint8_t ip[16], uint16_t port);
-bool rt_ep_peer_lla (const Rt *t, const uint8_t ip[16], uint16_t port,
-                     uint8_t out_lla[16]);
-bool rt_peer_ep_fnd (const Rt *t, const uint8_t peer_lla[16],
+bool rt_ep_peer_mac (const Rt *t, const uint8_t ip[16], uint16_t port,
+                     uint8_t out_mac[6]);
+bool rt_peer_ep_fnd (const Rt *t, const uint8_t peer_mac[6],
                      uint8_t out_ip[16], uint16_t *out_port);
-void rt_dir_hint_prune (Rt *t, const uint8_t lla[16]);
-void rt_dir_adv_note (Rt *t, const uint8_t lla[16], const uint8_t ip[16],
+void rt_dir_hint_prune (Rt *t, const uint8_t mac[6]);
+void rt_dir_adv_note (Rt *t, const uint8_t mac[6], const uint8_t ip[16],
                       uint16_t port, uint64_t sys_ts);
-Re *rt_dir_ent (Rt *t, const uint8_t lla[16]);
-void rt_dir_del (Rt *t, const uint8_t lla[16]);
-void rt_adm_sess (Rt *t, const uint8_t lla[16], uint64_t new_sid,
+Re *rt_dir_ent (Rt *t, const uint8_t mac[6]);
+void rt_dir_del (Rt *t, const uint8_t mac[6]);
+void rt_adm_sess (Rt *t, const uint8_t mac[6], uint64_t new_sid,
                   uint64_t sys_ts);
 void pp_init (PPool *p);
 void pp_free (PPool *p);

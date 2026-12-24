@@ -90,6 +90,14 @@ csum_fold (uint32_t sum)
 }
 
 static uint16_t
+csum_fold_part (uint32_t sum)
+{
+  while ((sum >> 16) != 0)
+    sum = (sum & 0xffffU) + (sum >> 16);
+  return (uint16_t)(sum & 0xffffU);
+}
+
+static uint16_t
 ip4_hdr_sum (const uint8_t *ip4, size_t ip_hl)
 {
   uint32_t sum = 0;
@@ -102,29 +110,6 @@ ip4_hdr_sum (const uint8_t *ip4, size_t ip_hl)
   return csum_fold (sum);
 }
 
-static uint16_t
-l4_sum_v4 (const uint8_t *ip4, uint8_t proto, const uint8_t *l4, size_t l4_len)
-{
-  uint32_t sum = 0;
-  sum = csum_add (sum, ip4 + 12, 8);
-  sum += proto;
-  sum += (uint16_t)l4_len;
-  sum = csum_add (sum, l4, l4_len);
-  return csum_fold (sum);
-}
-
-static uint16_t
-l4_sum_v6 (const uint8_t *ip6, uint8_t proto, const uint8_t *l4, size_t l4_len)
-{
-  uint32_t sum = 0;
-  sum = csum_add (sum, ip6 + 8, 32);
-  sum += (uint32_t)((l4_len >> 16) & 0xffffU);
-  sum += (uint32_t)(l4_len & 0xffffU);
-  sum += proto;
-  sum = csum_add (sum, l4, l4_len);
-  return csum_fold (sum);
-}
-
 static void
 gro_sum_prep (GroEnt *gro)
 {
@@ -134,18 +119,16 @@ gro_sum_prep (GroEnt *gro)
   if (gro->is_v6)
     {
       u16_be_wr (l3 + 4, (uint16_t)l4_len);
+      uint32_t sum = csum_add (0, l3 + 8, 32);
+      sum += (uint32_t)((l4_len >> 16) & 0xffffU);
+      sum += (uint32_t)(l4_len & 0xffffU);
+      sum += gro->proto;
       if (gro->proto == GRO_PROTO_TCP)
-        {
-          l4[16] = 0;
-          l4[17] = 0;
-          u16_be_wr (l4 + 16, l4_sum_v6 (l3, GRO_PROTO_TCP, l4, l4_len));
-        }
+        u16_be_wr (l4 + 16, csum_fold_part (sum));
       else
         {
           u16_be_wr (l4 + 4, (uint16_t)l4_len);
-          l4[6] = 0;
-          l4[7] = 0;
-          u16_be_wr (l4 + 6, l4_sum_v6 (l3, GRO_PROTO_UDP, l4, l4_len));
+          u16_be_wr (l4 + 6, csum_fold_part (sum));
         }
       return;
     }
@@ -154,18 +137,15 @@ gro_sum_prep (GroEnt *gro)
   l3[10] = 0;
   l3[11] = 0;
   u16_be_wr (l3 + 10, ip4_hdr_sum (l3, gro->ip_hl));
+  uint32_t sum = csum_add (0, l3 + 12, 8);
+  sum += gro->proto;
+  sum += (uint16_t)l4_len;
   if (gro->proto == GRO_PROTO_TCP)
-    {
-      l4[16] = 0;
-      l4[17] = 0;
-      u16_be_wr (l4 + 16, l4_sum_v4 (l3, GRO_PROTO_TCP, l4, l4_len));
-    }
+    u16_be_wr (l4 + 16, csum_fold_part (sum));
   else
     {
       u16_be_wr (l4 + 4, (uint16_t)l4_len);
-      l4[6] = 0;
-      l4[7] = 0;
-      u16_be_wr (l4 + 6, l4_sum_v4 (l3, GRO_PROTO_UDP, l4, l4_len));
+      u16_be_wr (l4 + 6, csum_fold_part (sum));
     }
 }
 

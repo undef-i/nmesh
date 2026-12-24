@@ -99,21 +99,21 @@ frag_bkt_bufs_ensure (FBktData *d)
 }
 
 static int
-frag_bkt_get (const uint8_t src_lla[16], uint32_t msg_id)
+frag_bkt_get (const uint8_t src_mac[6], uint32_t msg_id)
 {
   for (uint32_t i = 0; i < g_frag_cap; i++)
     {
       if (!g_frag_meta[i].is_act)
         continue;
       if (g_frag_meta[i].msg_id == msg_id
-          && memcmp (g_frag_meta[i].src_lla, src_lla, 16) == 0)
+          && memcmp (g_frag_meta[i].src_mac, src_mac, 6) == 0)
         return (int)i;
     }
   return -1;
 }
 
 static int
-frag_bkt_new (const uint8_t src_lla[16], uint32_t msg_id)
+frag_bkt_new (const uint8_t src_mac[6], uint32_t msg_id)
 {
   if (!frag_tab_rsv (g_frag_cap > 0 ? g_frag_cap : FRAG_BKT_CAP_INIT))
     return -1;
@@ -157,7 +157,7 @@ frag_bkt_new (const uint8_t src_lla[16], uint32_t msg_id)
 
   memset (m, 0, sizeof (*m));
   memset (d->rx_bmp, 0, (FRAG_DATA_MAX / 8U) + 1U);
-  memcpy (m->src_lla, src_lla, 16);
+  memcpy (m->src_mac, src_mac, 6);
   m->msg_id = msg_id;
   m->cre_ts = sys_ts ();
   m->is_act = true;
@@ -165,7 +165,7 @@ frag_bkt_new (const uint8_t src_lla[16], uint32_t msg_id)
 }
 
 uint8_t *
-frag_asm (const uint8_t src_lla[16], uint32_t msg_id, uint16_t off, bool mf,
+frag_asm (const uint8_t src_mac[6], uint32_t msg_id, uint16_t off, bool mf,
           const uint8_t *data, size_t data_len, uint16_t *out_len)
 {
   if (!data || data_len == 0)
@@ -176,9 +176,9 @@ frag_asm (const uint8_t src_lla[16], uint32_t msg_id, uint16_t off, bool mf,
       return NULL;
     }
 
-  int idx = frag_bkt_get (src_lla, msg_id);
+  int idx = frag_bkt_get (src_mac, msg_id);
   if (idx < 0)
-    idx = frag_bkt_new (src_lla, msg_id);
+    idx = frag_bkt_new (src_mac, msg_id);
   if (idx < 0)
     return NULL;
 
@@ -205,18 +205,40 @@ frag_asm (const uint8_t src_lla[16], uint32_t msg_id, uint16_t off, bool mf,
       return NULL;
     }
   memcpy (d->buf + off, data, data_len);
-  for (size_t i = 0; i < data_len; i++)
-    {
-      uint32_t pos = (uint32_t)off + (uint32_t)i;
-      uint32_t bit_idx = pos >> 3;
-      uint8_t mask = (uint8_t)(1U << (pos & 7U));
-
-      if ((d->rx_bmp[bit_idx] & mask) == 0)
-        {
-          d->rx_bmp[bit_idx] |= mask;
-          m->rx_bytes++;
-        }
-    }
+  {
+    size_t pos = off;
+    size_t left = data_len;
+    while (left > 0 && (pos & 7U) != 0)
+      {
+        uint8_t mask = (uint8_t)(1U << (pos & 7U));
+        if ((d->rx_bmp[pos >> 3] & mask) == 0)
+          {
+            d->rx_bmp[pos >> 3] |= mask;
+            m->rx_bytes++;
+          }
+        pos++;
+        left--;
+      }
+    while (left >= 8)
+      {
+        uint8_t *byte = &d->rx_bmp[pos >> 3];
+        m->rx_bytes += (uint32_t)__builtin_popcount ((unsigned)(~*byte & 0xffU));
+        *byte = 0xffU;
+        pos += 8;
+        left -= 8;
+      }
+    while (left > 0)
+      {
+        uint8_t mask = (uint8_t)(1U << (pos & 7U));
+        if ((d->rx_bmp[pos >> 3] & mask) == 0)
+          {
+            d->rx_bmp[pos >> 3] |= mask;
+            m->rx_bytes++;
+          }
+        pos++;
+        left--;
+      }
+  }
 
   if (m->end_seen && m->rx_bytes == m->tot_len)
     {

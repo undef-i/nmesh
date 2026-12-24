@@ -39,7 +39,7 @@ u32_rnd (void)
 }
 
 bool
-rt_gw_fnd (const Rt *rt, const uint8_t our_lla[16], bool static_only,
+rt_gw_fnd (const Rt *rt, const uint8_t our_mac[6], bool static_only,
            uint8_t out_ip[16], uint16_t *out_port)
 {
   bool has_res = false;
@@ -53,7 +53,7 @@ rt_gw_fnd (const Rt *rt, const uint8_t our_lla[16], bool static_only,
         continue;
       if (static_only && !re->is_static)
         continue;
-      if (memcmp (re->lla, our_lla, 16) == 0)
+      if (memcmp (re->mac, our_mac, 6) == 0)
         continue;
       int32_t m = re_m (re);
       if (m >= RT_F_INF)

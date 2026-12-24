@@ -38,7 +38,7 @@ typedef struct
 {
   bool is_tcp;
   int tcp_fd;
-  uint8_t peer_lla[16];
+  uint8_t peer_mac[6];
   uint8_t route_ip[16];
   uint16_t route_port;
 } TpSrc;
@@ -68,7 +68,7 @@ typedef struct
 typedef struct
 {
   uint8_t route_ip[16];
-  uint8_t peer_lla[16];
+  uint8_t peer_mac[6];
   uint16_t route_port;
   uint32_t flow_hash;
   uint32_t conn_idx;
@@ -86,7 +86,7 @@ typedef struct
   bool hello_tx;
   uint64_t auth_tok;
   uint64_t ts;
-  uint8_t peer_lla[16];
+  uint8_t peer_mac[6];
   uint8_t sock_ip[16];
   uint8_t route_ip[16];
   uint16_t route_port;
