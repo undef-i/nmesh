@@ -30,8 +30,11 @@ typedef struct __attribute__ ((packed))
 } PktHdr;
 
 #define PKT_TF_REL 0x80
+#define PKT_TF_FRAG 0x40
+#define PKT_TF_HOP_MASK 0x3f
 #define PKT_TF_TYPE_MASK 0x7f
-#define PKT_CH_SZ 2
+#define PKT_CH_SZ 1
+#define PKT_VNET_META_MAX 11
 #define PKT_NONCE_SZ 16
 #define PKT_MAC_SZ 16
 #define PKT_NONCE_CNT_SZ sizeof (uint64_t)
@@ -112,5 +115,5 @@ _Static_assert (sizeof (AdvEnt)
 _Static_assert (sizeof (FragHdr) == 6, "FragHdr size");
 _Static_assert (sizeof (ProbeHdr) == 6, "ProbeHdr size");
 _Static_assert (sizeof (StatHdr) == 20, "StatHdr size");
-_Static_assert (PKT_HDR_SZ == 34, "PKT_HDR_SZ");
+_Static_assert (PKT_HDR_SZ == 33, "PKT_HDR_SZ");
 _Static_assert (UDP_PL_MAX == 65535U - 20U - 8U, "UDP_PL_MAX");

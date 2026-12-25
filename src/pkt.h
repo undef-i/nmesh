@@ -11,6 +11,7 @@ uint8_t *pkt_enc_psk (Cry *s, const uint8_t hdr[PKT_CH_SZ],
 uint8_t *pkt_enc_to (Cry *s, const uint8_t dst_mac[6],
                      const uint8_t hdr[PKT_CH_SZ], const uint8_t *payload,
                      size_t pl_len, uint8_t *buf, size_t *out_len);
+size_t pkt_vnet_meta_len (const uint8_t *vnet, size_t vnet_len);
 void hdr_bld (uint8_t pkt_type, uint8_t rel_f, uint8_t hop_c,
               uint8_t hdr[PKT_CH_SZ]);
 uint8_t *data_bld_zc_cnt_key (const CryKey *k, uint8_t *ipv6_ptr_start,

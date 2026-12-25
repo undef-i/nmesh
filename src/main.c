@@ -28,6 +28,9 @@
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <string.h>
 #include <sys/socket.h>
 #include <sys/stat.h>
@@ -809,6 +812,18 @@ hex_dec (const char *s, uint8_t *out, size_t n)
 }
 
 static int
+keygen_psk (void)
+{
+  uint8_t key[32];
+  randombytes_buf (key, sizeof (key));
+  char hex[sizeof (key) * 2 + 1];
+  hex_enc (key, sizeof (key), hex);
+  sodium_memzero (key, sizeof (key));
+  printf ("%s\n", hex);
+  return 0;
+}
+
+static int
 keygen_master (void)
 {
   uint8_t msk[IBS_MSK_SZ];
@@ -886,20 +901,26 @@ keygen_run (int argc, char **argv)
       fprintf (stderr, "main: sodium init failed\n");
       return 1;
     }
+  if (argc == 3 && strcmp (argv[2], "psk") == 0)
+    return keygen_psk ();
   if (argc == 3 && strcmp (argv[2], "master") == 0)
     return keygen_master ();
   if (argc == 5 && strcmp (argv[2], "extract") == 0)
     return keygen_extract (argv[3], argv[4]);
   fprintf (stderr,
-           "main: usage: %s keygen master, or %s keygen extract "
-           "<master file> <mac>\n",
-           argv[0], argv[0]);
+           "main: usage: %s keygen psk, %s keygen master, or "
+           "%s keygen extract <master file> <mac>\n",
+           argv[0], argv[0], argv[0]);
   return 1;
 }
 
 int
 main (int argc, char **argv)
 {
+#if defined(__GLIBC__)
+  mallopt (M_MMAP_THRESHOLD, 65536);
+  mallopt (M_TRIM_THRESHOLD, 65536);
+#endif
   int rc = 1;
   const char *cfg_path = "nmesh.conf";
   bool cfg_given = false;

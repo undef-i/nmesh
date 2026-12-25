@@ -4,12 +4,17 @@
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
+#include <time.h>
 
 _Static_assert (CRY_KX_PUB_SZ == crypto_scalarmult_BYTES,
                 "x25519 public key size");
 _Static_assert (CRY_KX_SEC_SZ == crypto_scalarmult_SCALARBYTES,
                 "x25519 secret key size");
 #define AG_KEY_SZ 32
+#define CRY_KDF_DOM_KEY_L2H 4U
+#define CRY_KDF_DOM_KEY_H2L 5U
+#define CRY_KDF_DOM_SID_L2H 6U
+#define CRY_KDF_DOM_SID_H2L 7U
 #define AG_NONCE_SZ 32
 #define AG_MAC_SZ 32
 
@@ -1032,23 +1037,7 @@ cry_init (Cry *s, const uint8_t psk[32], bool auth_ibs)
   if (auth_ibs)
     randombytes_buf (s->key, sizeof (s->key));
   else
-    {
-      /* Fixed salt: both ends must derive the same master key from the PSK. */
-      /* Wire protocol: changing a separator changes every derived key. */
-#define CRY_KDF_DOM_KEY_L2H 4U
-#define CRY_KDF_DOM_KEY_H2L 5U
-#define CRY_KDF_DOM_SID_L2H 6U
-#define CRY_KDF_DOM_SID_H2L 7U
-
-static const uint8_t psk_salt[crypto_pwhash_SALTBYTES]
-          = "nmesh-psk-salt01";
-      if (crypto_pwhash (s->key, sizeof (s->key), (const char *)psk,
-                         32, psk_salt, crypto_pwhash_OPSLIMIT_INTERACTIVE,
-                         crypto_pwhash_MEMLIMIT_INTERACTIVE,
-                         crypto_pwhash_ALG_ARGON2ID13)
-          != 0)
-        return -1;
-    }
+    memcpy (s->key, psk, sizeof (s->key));
   atomic_store_explicit (&s->cnt, 1, memory_order_relaxed);
   randombytes_buf (s->n_sid, CRY_NONCE_SID_SZ);
   randombytes_buf (s->kx_sk, CRY_KX_SEC_SZ);
@@ -1111,6 +1100,32 @@ cry_kx_pub (Cry *s)
   return s ? s->kx_pk : NULL;
 }
 
+static uint64_t
+cry_now_ms (void)
+{
+  struct timespec ts;
+  clock_gettime (CLOCK_MONOTONIC, &ts);
+  return (uint64_t)ts.tv_sec * 1000ULL + (uint64_t)ts.tv_nsec / 1000000ULL;
+}
+
+void
+cry_kx_rotate (Cry *s, uint64_t now_ms)
+{
+  if (!s)
+    return;
+  pthread_mutex_lock (&s->mtx);
+  if (s->kx_rot_ms == 0)
+    s->kx_rot_ms = now_ms;
+  else if (now_ms >= s->kx_rot_ms + 120000ULL)
+    {
+      sodium_memzero (s->kx_sk, sizeof (s->kx_sk));
+      randombytes_buf (s->kx_sk, CRY_KX_SEC_SZ);
+      crypto_scalarmult_base (s->kx_pk, s->kx_sk);
+      s->kx_rot_ms = now_ms;
+    }
+  pthread_mutex_unlock (&s->mtx);
+}
+
 bool
 cry_peer_rekey (Cry *s, const uint8_t our_mac[6],
                 const uint8_t peer_mac[6],
@@ -1157,6 +1172,15 @@ cry_peer_rekey (Cry *s, const uint8_t our_mac[6],
   CryPeer *p = cry_peer_get_locked (s, peer_mac);
   if (p)
     {
+      const uint8_t *new_rx_sid
+          = our_low ? high_to_low_sid : low_to_high_sid;
+      if (p->ready
+          && memcmp (p->rx_sid, new_rx_sid, CRY_NONCE_SID_SZ) != 0)
+        {
+          memcpy (p->prev_rx_key, p->rx_key, sizeof (p->prev_rx_key));
+          memcpy (p->prev_rx_sid, p->rx_sid, sizeof (p->prev_rx_sid));
+          p->prev_rx_exp_ms = cry_now_ms () + 180000ULL;
+        }
       memcpy (p->peer_pk, peer_pk, CRY_KX_PUB_SZ);
       if (our_low)
         {
@@ -1192,6 +1216,19 @@ cry_rx_sid_known (Cry *s, const uint8_t sid[CRY_NONCE_SID_SZ])
     return false;
   pthread_mutex_lock (&s->mtx);
   bool ok = cry_peer_fnd_rx_sid_locked (s, sid) != NULL;
+  if (!ok)
+    {
+      uint64_t now = cry_now_ms ();
+      for (uint32_t i = 0; i < s->peer_cnt; i++)
+        if (s->peer_arr[i].ready && now < s->peer_arr[i].prev_rx_exp_ms
+            && memcmp (s->peer_arr[i].prev_rx_sid, sid,
+                       CRY_NONCE_SID_SZ)
+                   == 0)
+          {
+            ok = true;
+            break;
+          }
+    }
   pthread_mutex_unlock (&s->mtx);
   return ok;
 }
@@ -1240,6 +1277,23 @@ cry_rx_key_get (Cry *s, const uint8_t src_mac[6],
       memcpy (out->key, p->rx_key, sizeof (out->key));
       memcpy (out->sid, p->rx_sid, sizeof (out->sid));
       out->is_val = true;
+    }
+  if (!out->is_val)
+    {
+      uint64_t now = cry_now_ms ();
+      for (uint32_t i = 0; i < s->peer_cnt; i++)
+        {
+          CryPeer *q = &s->peer_arr[i];
+          if (q->ready && now < q->prev_rx_exp_ms
+              && memcmp (q->prev_rx_sid, nonce, CRY_NONCE_SID_SZ) == 0)
+            {
+              memcpy (out->mac, q->mac, 6);
+              memcpy (out->key, q->prev_rx_key, sizeof (out->key));
+              memcpy (out->sid, q->prev_rx_sid, sizeof (out->sid));
+              out->is_val = true;
+              break;
+            }
+        }
     }
   pthread_mutex_unlock (&s->mtx);
   return out->is_val;

@@ -14,6 +14,9 @@
 #include <sodium.h>
 #include <stdio.h>
 #include <stdlib.h>
+#if defined(__GLIBC__)
+#include <malloc.h>
+#endif
 #include <string.h>
 #include <sys/socket.h>
 #include <unistd.h>
@@ -371,14 +374,9 @@ str_to_p (const char *s, P *p)
 static int
 psk_prs (const char *s, uint8_t out[32])
 {
-  static const uint8_t salt[crypto_pwhash_SALTBYTES] = "nmesh psk derive";
-  size_t s_len = strlen (s);
-  if (s_len == 0)
+  if (!s || strlen (s) != 64)
     return -1;
-  return crypto_pwhash (out, 32, s, (unsigned long long)s_len, salt,
-                        crypto_pwhash_OPSLIMIT_INTERACTIVE,
-                        crypto_pwhash_MEMLIMIT_INTERACTIVE,
-                        crypto_pwhash_ALG_DEFAULT);
+  return hex_dec (s, out, 32);
 }
 
 static int

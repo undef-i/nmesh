@@ -445,7 +445,6 @@ tp_pkt_enc (Cry *s, uint8_t pkt_type, const uint8_t *payload, size_t pl_len,
   uint8_t hdr[PKT_CH_SZ];
   uint8_t nonce[PKT_NONCE_SZ], mac[PKT_MAC_SZ];
   hdr[0] = (uint8_t)(pkt_type & PKT_TF_TYPE_MASK);
-  hdr[1] = 32;
   uint8_t *ct = buf + PKT_NONCE_SZ + PKT_MAC_SZ;
   memcpy (ct, hdr, PKT_CH_SZ);
   memcpy (ct + PKT_CH_SZ, payload, pl_len);

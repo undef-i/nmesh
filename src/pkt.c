@@ -54,10 +54,186 @@ void
 hdr_bld (uint8_t pkt_type, uint8_t rel_f, uint8_t hop_c,
          uint8_t hdr[PKT_CH_SZ])
 {
-  hdr[0] = (uint8_t)(pkt_type & PKT_TF_TYPE_MASK);
   if (rel_f != 0)
-    hdr[0] |= PKT_TF_REL;
-  hdr[1] = hop_c;
+    hdr[0] = (uint8_t)(PKT_TF_REL
+                       | (pkt_type == PT_FRAG ? PKT_TF_FRAG : 0U)
+                       | (hop_c & PKT_TF_HOP_MASK));
+  else
+    hdr[0] = (uint8_t)(pkt_type & PKT_TF_TYPE_MASK);
+}
+
+#define VM_NONE 0U
+#define VM_CSUM 1U
+#define VM_GSO 2U
+#define VM_RAW 3U
+#define VM_F_NEEDS_CSUM 1U
+#define VM_GSO_TCPV4 1U
+#define VM_GSO_TCPV6 2U
+#define VM_GSO_UDP 3U
+#define VM_GSO_UDP_L4 5U
+#define VM_GSO_ECN 0x80U
+
+static uint16_t
+le16_rd (const uint8_t *s)
+{
+  return (uint16_t)(s[0] | ((uint16_t)s[1] << 8));
+}
+
+static bool
+eth_csum_exp (const uint8_t *eth, size_t eth_len, uint16_t *csum_start,
+              uint16_t *csum_off, uint16_t *hdr_len)
+{
+  if (!eth || eth_len < 14U + 20U)
+    return false;
+  size_t l3 = 14U;
+  uint16_t et = (uint16_t)(((uint16_t)eth[12] << 8) | eth[13]);
+  if (et == 0x8100U || et == 0x88a8U)
+    {
+      if (eth_len < 18U + 20U)
+        return false;
+      et = (uint16_t)(((uint16_t)eth[16] << 8) | eth[17]);
+      l3 = 18U;
+    }
+  const uint8_t *ip = eth + l3;
+  size_t ip_hl;
+  uint8_t proto;
+  if (et == 0x0800U && (ip[0] >> 4) == 4U)
+    {
+      ip_hl = (size_t)(ip[0] & 0x0fU) * 4U;
+      if (ip_hl < 20U || l3 + ip_hl + 8U > eth_len)
+        return false;
+      proto = ip[9];
+    }
+  else if (et == 0x86ddU && (ip[0] >> 4) == 6U)
+    {
+      ip_hl = 40U;
+      if (l3 + ip_hl + 8U > eth_len)
+        return false;
+      proto = ip[6];
+    }
+  else
+    return false;
+  const uint8_t *l4 = ip + ip_hl;
+  size_t l4_hl;
+  if (proto == 6U)
+    {
+      l4_hl = (size_t)(l4[12] >> 4) * 4U;
+      if (l4_hl < 20U || l3 + ip_hl + l4_hl > eth_len)
+        return false;
+      *csum_off = 16U;
+    }
+  else if (proto == 17U)
+    {
+      l4_hl = 8U;
+      *csum_off = 6U;
+    }
+  else
+    return false;
+  *csum_start = (uint16_t)(l3 + ip_hl);
+  *hdr_len = (uint16_t)(l3 + ip_hl + l4_hl);
+  return true;
+}
+
+static size_t
+vnet_meta_enc (const uint8_t *vnet, size_t vnet_len,
+               uint8_t meta[PKT_VNET_META_MAX])
+{
+  if (!vnet || vnet_len < 10U)
+    return 0;
+  uint8_t flags = vnet[0];
+  uint8_t gso_t = vnet[1];
+  uint16_t hdr_len = le16_rd (vnet + 2);
+  uint16_t gso_sz = le16_rd (vnet + 4);
+  uint16_t csum_start = le16_rd (vnet + 6);
+  uint16_t csum_off = le16_rd (vnet + 8);
+  const uint8_t *eth = vnet + 10;
+  size_t eth_len = vnet_len - 10U;
+  if (flags == 0 && gso_t == 0 && hdr_len == 0 && gso_sz == 0
+      && csum_start == 0 && csum_off == 0)
+    {
+      meta[0] = VM_NONE;
+      return 1;
+    }
+  uint16_t exp_start = 0, exp_off = 0, exp_hdr = 0;
+  bool exp_ok = eth_csum_exp (eth, eth_len, &exp_start, &exp_off, &exp_hdr);
+  if (exp_ok && flags == VM_F_NEEDS_CSUM && csum_start == exp_start
+      && csum_off == exp_off)
+    {
+      if (gso_t == 0 && gso_sz == 0
+          && (hdr_len == 0 || hdr_len == exp_hdr))
+        {
+          meta[0] = VM_CSUM;
+          return 1;
+        }
+      uint8_t base = (uint8_t)(gso_t & (uint8_t)~VM_GSO_ECN);
+      if ((base == VM_GSO_TCPV4 || base == VM_GSO_TCPV6
+           || base == VM_GSO_UDP || base == VM_GSO_UDP_L4)
+          && hdr_len == exp_hdr)
+        {
+          meta[0] = VM_GSO;
+          meta[1] = gso_t;
+          meta[2] = (uint8_t)gso_sz;
+          meta[3] = (uint8_t)(gso_sz >> 8);
+          return 4;
+        }
+    }
+  meta[0] = VM_RAW;
+  memcpy (meta + 1, vnet, 10U);
+  return PKT_VNET_META_MAX;
+}
+
+size_t
+pkt_vnet_meta_len (const uint8_t *vnet, size_t vnet_len)
+{
+  uint8_t meta[PKT_VNET_META_MAX];
+  return vnet_meta_enc (vnet, vnet_len, meta);
+}
+
+static bool
+vnet_meta_dec (const uint8_t *meta, size_t meta_avail, uint8_t *eth,
+               size_t eth_len, size_t *meta_len)
+{
+  if (!meta || meta_avail < 1U || !eth)
+    return false;
+  uint8_t *vh = eth - 10;
+  uint8_t kind = meta[0];
+  if (kind == VM_NONE)
+    {
+      memset (vh, 0, 10U);
+      *meta_len = 1;
+      return true;
+    }
+  if (kind == VM_RAW)
+    {
+      if (meta_avail < PKT_VNET_META_MAX)
+        return false;
+      memmove (vh, meta + 1, 10U);
+      *meta_len = PKT_VNET_META_MAX;
+      return true;
+    }
+  if (kind != VM_CSUM && kind != VM_GSO)
+    return false;
+  if (kind == VM_GSO && meta_avail < 4U)
+    return false;
+  uint16_t csum_start = 0, csum_off = 0, hdr_len = 0;
+  if (!eth_csum_exp (eth, eth_len, &csum_start, &csum_off, &hdr_len))
+    return false;
+  memset (vh, 0, 10U);
+  vh[0] = VM_F_NEEDS_CSUM;
+  if (kind == VM_GSO)
+    {
+      vh[1] = meta[1];
+      vh[4] = meta[2];
+      vh[5] = meta[3];
+    }
+  vh[2] = (uint8_t)hdr_len;
+  vh[3] = (uint8_t)(hdr_len >> 8);
+  vh[6] = (uint8_t)csum_start;
+  vh[7] = (uint8_t)(csum_start >> 8);
+  vh[8] = (uint8_t)csum_off;
+  vh[9] = (uint8_t)(csum_off >> 8);
+  *meta_len = (kind == VM_GSO) ? 4U : 1U;
+  return true;
 }
 
 static uint8_t *
@@ -128,20 +304,29 @@ data_bld_zc_cnt_key (const CryKey *k, uint8_t *ipv6_ptr_start,
     }
   uint8_t *payload = ipv6_ptr_start;
   size_t pl_len = ipv6_len;
-  uint8_t *pkt_ptr = payload - PKT_HDR_SZ;
-  uint8_t *inner_ptr = payload - PKT_CH_SZ;
-  uint8_t hdr[PKT_CH_SZ];
-  hdr_bld (PT_DATA, rel_f, hop_c, hdr);
-  memcpy (inner_ptr, hdr, PKT_CH_SZ);
-  if (cry_key_enc_cnt (k, cnt, inner_ptr, pl_len + PKT_CH_SZ, NULL, 0,
-                       pkt_ptr, pkt_ptr + PKT_NONCE_SZ, inner_ptr)
+  uint8_t meta[PKT_VNET_META_MAX];
+  size_t meta_len = vnet_meta_enc (payload, pl_len, meta);
+  if (meta_len == 0)
+    {
+      if (out_len)
+        *out_len = 0;
+      return NULL;
+    }
+  uint8_t *eth = payload + 10U;
+  uint8_t *inner_ptr = eth - PKT_CH_SZ - meta_len;
+  uint8_t *pkt_ptr = inner_ptr - PKT_NONCE_SZ - PKT_MAC_SZ;
+  hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
+  memcpy (inner_ptr + PKT_CH_SZ, meta, meta_len);
+  size_t ct_len = PKT_CH_SZ + meta_len + (pl_len - 10U);
+  if (cry_key_enc_cnt (k, cnt, inner_ptr, ct_len, NULL, 0, pkt_ptr,
+                       pkt_ptr + PKT_NONCE_SZ, inner_ptr)
       != 0)
     {
       if (out_len)
         *out_len = 0;
       return NULL;
     }
-  *out_len = PKT_HDR_SZ + pl_len;
+  *out_len = PKT_NONCE_SZ + PKT_MAC_SZ + ct_len;
   return pkt_ptr;
 }
 
@@ -282,23 +467,54 @@ pkt_dec_prep (uint8_t *raw, size_t raw_len, uint8_t *pt_buf, size_t pt_len,
   *ct_len = raw_len - PKT_NONCE_SZ - PKT_MAC_SZ;
   if (*ct_len < PKT_CH_SZ)
     return -1;
-  *pt = pt_buf ? pt_buf : (raw + PKT_NONCE_SZ + PKT_MAC_SZ);
-  size_t pt_cap = pt_buf ? pt_len : *ct_len;
+  *pt = pt_buf ? pt_buf + 8U : (raw + PKT_NONCE_SZ + PKT_MAC_SZ);
+  size_t pt_cap = pt_buf ? (pt_len > 8U ? pt_len - 8U : 0U) : *ct_len;
   if (*ct_len > pt_cap)
     return -1;
   return 0;
 }
 
-static void
+static bool
 pkt_hdr_fill (const uint8_t *pt, size_t ct_len, PktHdr *hdr_out,
               uint8_t **pt_out, size_t *pt_len_out)
 {
   uint8_t tf = pt[0];
-  hdr_out->pkt_type = (uint8_t)(tf & PKT_TF_TYPE_MASK);
-  hdr_out->rel_f = (uint8_t)((tf & PKT_TF_REL) != 0);
-  hdr_out->hop_c = pt[1];
-  *pt_out = (uint8_t *)pt + PKT_CH_SZ;
-  *pt_len_out = ct_len - PKT_CH_SZ;
+  if ((tf & PKT_TF_REL) != 0)
+    {
+      hdr_out->pkt_type = (tf & PKT_TF_FRAG) != 0 ? PT_FRAG : PT_DATA;
+      hdr_out->rel_f = 1;
+      hdr_out->hop_c = (uint8_t)(tf & PKT_TF_HOP_MASK);
+    }
+  else
+    {
+      hdr_out->pkt_type = (uint8_t)(tf & PKT_TF_TYPE_MASK);
+      hdr_out->rel_f = 0;
+      hdr_out->hop_c = 32;
+    }
+  if (hdr_out->pkt_type != PT_DATA)
+    {
+      *pt_out = (uint8_t *)pt + PKT_CH_SZ;
+      *pt_len_out = ct_len - PKT_CH_SZ;
+      return true;
+    }
+  if (ct_len < PKT_CH_SZ + 1U + 14U)
+    return false;
+  size_t meta_len = 0;
+  uint8_t kind = pt[PKT_CH_SZ];
+  size_t meta_guess = (kind == VM_GSO)    ? 4U
+                      : (kind == VM_RAW)  ? PKT_VNET_META_MAX
+                                          : 1U;
+  if (ct_len < PKT_CH_SZ + meta_guess + 14U)
+    return false;
+  uint8_t *eth = (uint8_t *)pt + PKT_CH_SZ + meta_guess;
+  size_t eth_len = ct_len - PKT_CH_SZ - meta_guess;
+  if (!vnet_meta_dec (pt + PKT_CH_SZ, ct_len - PKT_CH_SZ, eth, eth_len,
+                      &meta_len)
+      || meta_len != meta_guess)
+    return false;
+  *pt_out = eth - 10U;
+  *pt_len_out = eth_len + 10U;
+  return true;
 }
 
 int
@@ -313,8 +529,7 @@ pkt_dec_key (const CryKey *k, uint8_t *raw, size_t raw_len, PktHdr *hdr_out,
     return -1;
   if (cry_key_dec (k, ct, ct_len, NULL, 0, nonce, mac, pt) != 0)
     return -1;
-  pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out);
-  return 0;
+  return pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out) ? 0 : -1;
 }
 
 bool
@@ -327,21 +542,27 @@ data_bld_zc_cnt_key4 (const CryKey *k, uint8_t *frame[4], size_t frame_len[4],
   CryEncItm itm[4];
   for (int j = 0; j < 4; j++)
     {
-      uint8_t *inner_ptr = frame[j] - PKT_CH_SZ;
+      uint8_t meta[PKT_VNET_META_MAX];
+      size_t meta_len = vnet_meta_enc (frame[j], frame_len[j], meta);
+      if (meta_len == 0)
+        return false;
+      uint8_t *eth = frame[j] + 10U;
+      uint8_t *inner_ptr = eth - PKT_CH_SZ - meta_len;
       hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
+      memcpy (inner_ptr + PKT_CH_SZ, meta, meta_len);
       itm[j].pt = inner_ptr;
-      itm[j].pt_len = frame_len[j] + PKT_CH_SZ;
+      itm[j].pt_len = PKT_CH_SZ + meta_len + (frame_len[j] - 10U);
       itm[j].ad = NULL;
       itm[j].ad_len = 0;
       itm[j].cnt = cnt[j];
-      itm[j].nonce = frame[j] - PKT_HDR_SZ;
-      itm[j].mac = frame[j] - PKT_HDR_SZ + PKT_NONCE_SZ;
+      itm[j].nonce = inner_ptr - PKT_NONCE_SZ - PKT_MAC_SZ;
+      itm[j].mac = itm[j].nonce + PKT_NONCE_SZ;
       itm[j].ct = inner_ptr;
       itm[j].pt2 = NULL;
       itm[j].pt2_len = 0;
       itm[j].ct2 = NULL;
-      out_ptr[j] = frame[j] - PKT_HDR_SZ;
-      out_len[j] = PKT_HDR_SZ + frame_len[j];
+      out_ptr[j] = itm[j].nonce;
+      out_len[j] = PKT_NONCE_SZ + PKT_MAC_SZ + itm[j].pt_len;
     }
   return cry_key_enc_cnt4 (k, itm) == 0;
 }
@@ -351,17 +572,24 @@ data_bld_seg_key (const CryKey *k, uint8_t *head, size_t head_len,
                   uint8_t *pl, size_t pl_len, uint8_t rel_f, uint8_t hop_c,
                   uint64_t cnt, uint8_t **out_ptr, size_t *out_len)
 {
-  if (!k || !k->is_val)
+  if (!k || !k->is_val || head_len < 10U)
     return false;
-  uint8_t *inner_ptr = head - PKT_CH_SZ;
+  uint8_t meta[PKT_VNET_META_MAX];
+  size_t meta_len = vnet_meta_enc (head, head_len, meta);
+  if (meta_len == 0)
+    return false;
+  uint8_t *eth = head + 10U;
+  uint8_t *inner_ptr = eth - PKT_CH_SZ - meta_len;
   hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
-  if (cry_key_enc_cnt2 (k, cnt, inner_ptr, head_len + PKT_CH_SZ, pl, pl_len,
-                        head - PKT_HDR_SZ,
-                        head - PKT_HDR_SZ + PKT_NONCE_SZ, inner_ptr)
+  memcpy (inner_ptr + PKT_CH_SZ, meta, meta_len);
+  size_t part_len = PKT_CH_SZ + meta_len + (head_len - 10U);
+  uint8_t *pkt_ptr = inner_ptr - PKT_NONCE_SZ - PKT_MAC_SZ;
+  if (cry_key_enc_cnt2 (k, cnt, inner_ptr, part_len, pl, pl_len, pkt_ptr,
+                        pkt_ptr + PKT_NONCE_SZ, inner_ptr)
       != 0)
     return false;
-  *out_ptr = head - PKT_HDR_SZ;
-  *out_len = PKT_HDR_SZ + head_len;
+  *out_ptr = pkt_ptr;
+  *out_len = PKT_NONCE_SZ + PKT_MAC_SZ + part_len;
   return true;
 }
 
@@ -376,21 +604,29 @@ data_bld_seg_key4 (const CryKey *k, uint8_t *head[4], size_t head_len[4],
   CryEncItm itm[4];
   for (int j = 0; j < 4; j++)
     {
-      uint8_t *inner_ptr = head[j] - PKT_CH_SZ;
+      if (head_len[j] < 10U)
+        return false;
+      uint8_t meta[PKT_VNET_META_MAX];
+      size_t meta_len = vnet_meta_enc (head[j], head_len[j], meta);
+      if (meta_len == 0)
+        return false;
+      uint8_t *eth = head[j] + 10U;
+      uint8_t *inner_ptr = eth - PKT_CH_SZ - meta_len;
       hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
+      memcpy (inner_ptr + PKT_CH_SZ, meta, meta_len);
       itm[j].pt = inner_ptr;
-      itm[j].pt_len = head_len[j] + PKT_CH_SZ;
+      itm[j].pt_len = PKT_CH_SZ + meta_len + (head_len[j] - 10U);
       itm[j].pt2 = pl[j];
       itm[j].pt2_len = pl_len[j];
       itm[j].ad = NULL;
       itm[j].ad_len = 0;
       itm[j].cnt = cnt[j];
-      itm[j].nonce = head[j] - PKT_HDR_SZ;
-      itm[j].mac = head[j] - PKT_HDR_SZ + PKT_NONCE_SZ;
+      itm[j].nonce = inner_ptr - PKT_NONCE_SZ - PKT_MAC_SZ;
+      itm[j].mac = itm[j].nonce + PKT_NONCE_SZ;
       itm[j].ct = inner_ptr;
       itm[j].ct2 = pl[j];
-      out_ptr[j] = head[j] - PKT_HDR_SZ;
-      out_len[j] = PKT_HDR_SZ + head_len[j];
+      out_ptr[j] = itm[j].nonce;
+      out_len[j] = PKT_NONCE_SZ + PKT_MAC_SZ + itm[j].pt_len;
     }
   return cry_key_enc_cnt4 (k, itm) == 0;
 }
@@ -432,9 +668,9 @@ pkt_dec_key4 (const CryKey *k, uint8_t *raw[4], size_t raw_len[4],
   for (int j = 0; j < 4; j++)
     if (itm[j].rc == 0)
       {
-        pkt_hdr_fill (itm[j].pt, itm[j].ct_len, &hdr_out[j], &pt_out[j],
-                      &pt_len_out[j]);
-        rc[j] = 0;
+        if (pkt_hdr_fill (itm[j].pt, itm[j].ct_len, &hdr_out[j],
+                          &pt_out[j], &pt_len_out[j]))
+          rc[j] = 0;
       }
 }
 
@@ -451,8 +687,7 @@ pkt_dec (Cry *s, uint8_t *raw, size_t raw_len, uint8_t *pt_buf,
     return -1;
   if (cry_dec (s, ct, ct_len, NULL, 0, nonce, mac, pt) != 0)
     return -1;
-  pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out);
-  return 0;
+  return pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out) ? 0 : -1;
 }
 
 int
@@ -492,8 +727,7 @@ pkt_dec_from (Cry *s, const uint8_t src_mac[6], uint8_t *raw, size_t raw_len,
     }
   if (used_psk)
     *used_psk = psk;
-  pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out);
-  return 0;
+  return pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out) ? 0 : -1;
 }
 
 int

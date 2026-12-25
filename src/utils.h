@@ -131,7 +131,7 @@ static inline uint16_t
 tnl_vnet_cap_get (uint16_t path_mtu, const uint8_t tx_ip[16])
 {
   uint16_t oip_oh = is_ip_v4m (tx_ip) ? 20U : 40U;
-  uint32_t tnl_oh = (uint32_t)oip_oh + 8U + (uint32_t)PKT_HDR_SZ;
+  uint32_t tnl_oh = (uint32_t)oip_oh + 8U + (uint32_t)PKT_HDR_SZ - 9U;
   return (path_mtu > tnl_oh) ? (uint16_t)(path_mtu - tnl_oh) : 0;
 }
 
@@ -151,7 +151,7 @@ tnl_inner_l3_cap_get (uint16_t vnet_cap, size_t frame_l3_off)
 static inline size_t
 tnl_frag_pl_cap_get (uint16_t vnet_cap, bool is_relay)
 {
-  size_t frag_oh = sizeof (FragHdr) + (is_relay ? 6U : 0U);
+  size_t frag_oh = sizeof (FragHdr) + (is_relay ? 6U : 0U) + 9U;
   return (vnet_cap > frag_oh) ? (size_t)(vnet_cap - frag_oh) : 0;
 }
 

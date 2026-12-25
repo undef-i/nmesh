@@ -67,8 +67,8 @@ udp_drop_x_note (uint64_t n)
 #else
 #define UDP_GSO_MAX_SEGS 64
 #endif
-#define UDP_RX_SPLIT_MAX (BATCH_MAX * UDP_GSO_MAX_SEGS)
-#define UDP_RX_SPLIT_DATA_MAX (BATCH_MAX * 65536U)
+#define UDP_RX_SPLIT_MAX 4096
+#define UDP_RX_SPLIT_DATA_MAX (64U * 65536U)
 
 static int udp_pend_add (Udp *s, const UdpMsg *m);
 static void udp_pend_drop_log (int pr);
@@ -154,7 +154,7 @@ udp_pend_rsv (Udp *s, uint32_t need)
     }
   if (!udp_ring_cap_ok (new_cap))
     return false;
-  UdpPMsg *new_arr = calloc ((size_t)new_cap, sizeof (*new_arr));
+  UdpPMsg *new_arr = malloc ((size_t)new_cap * sizeof (*new_arr));
   if (!new_arr)
     return false;
   if (s->pend_arr && old_cap > 0)
@@ -178,7 +178,7 @@ udp_rx_split_init (Udp *s)
   UdpRxSeg *arr = calloc (UDP_RX_SPLIT_MAX, sizeof (*arr));
   if (!arr)
     return false;
-  uint8_t *data = calloc (UDP_RX_SPLIT_DATA_MAX, 1);
+  uint8_t *data = malloc (UDP_RX_SPLIT_DATA_MAX);
   if (!data)
     {
       free (arr);
@@ -810,7 +810,7 @@ udp_init (Udp *s, uint16_t *port)
       s->rx_gro_cap = 8;
   }
 #endif
-  s->rx_split_drn_bufs = calloc (BATCH_MAX, sizeof (*s->rx_split_drn_bufs));
+  s->rx_split_drn_bufs = malloc (64 * sizeof (*s->rx_split_drn_bufs));
   if (!s->rx_split_arr || !s->rx_split_drn_bufs)
     {
       udp_free (s);
@@ -818,7 +818,7 @@ udp_init (Udp *s, uint16_t *port)
     }
   if (s->gro_en)
     {
-      s->gro_buf_arr = calloc (BATCH_MAX, sizeof (*s->gro_buf_arr));
+      s->gro_buf_arr = malloc (32 * sizeof (*s->gro_buf_arr));
       if (!s->gro_buf_arr)
         {
           udp_free (s);
@@ -827,7 +827,7 @@ udp_init (Udp *s, uint16_t *port)
     }
   else
     {
-      s->rx_buf_arr = calloc (BATCH_MAX, sizeof (*s->rx_buf_arr));
+      s->rx_buf_arr = malloc (64 * sizeof (*s->rx_buf_arr));
       if (!s->rx_buf_arr)
         {
           udp_free (s);
@@ -990,7 +990,7 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
     return 0;
   if (m_cnt > BATCH_MAX)
     m_cnt = BATCH_MAX;
-  int out_cnt = udp_rx_split_pkt_drn (s, pkt_arr, m_cnt);
+  int out_cnt = udp_rx_split_pkt_drn (s, pkt_arr, m_cnt > 64 ? 64 : m_cnt);
   if (out_cnt >= m_cnt)
     return out_cnt;
   if (!s->gro_en)
@@ -1012,7 +1012,8 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
             }
           is_init = true;
         }
-      for (int i = out_cnt; i < m_cnt; i++)
+      int want = m_cnt > 64 ? 64 : m_cnt;
+      for (int i = out_cnt; i < want; i++)
         {
           iovs[i].iov_base = s->rx_buf_arr[i];
           iovs[i].iov_len = UDP_PL_MAX;
@@ -1020,7 +1021,7 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
           msg_arr[i].msg_hdr.msg_flags = 0;
           msg_arr[i].msg_len = 0;
         }
-      int rx_cnt = recvmmsg (s->fd, msg_arr + out_cnt, m_cnt - out_cnt,
+      int rx_cnt = recvmmsg (s->fd, msg_arr + out_cnt, want - out_cnt,
                              MSG_DONTWAIT, NULL);
       if (rx_cnt < 0)
         {
@@ -1150,8 +1151,8 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
           int cap = (m_cnt * rx_cnt) / produced;
           if (cap < 1)
             cap = 1;
-          if (cap > BATCH_MAX)
-            cap = BATCH_MAX;
+          if (cap > 32)
+            cap = 32;
           s->rx_gro_cap = cap;
         }
     }

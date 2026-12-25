@@ -22,6 +22,9 @@ typedef struct
   uint8_t rx_key[32];
   uint8_t tx_sid[CRY_NONCE_SID_SZ];
   uint8_t rx_sid[CRY_NONCE_SID_SZ];
+  uint8_t prev_rx_key[32];
+  uint8_t prev_rx_sid[CRY_NONCE_SID_SZ];
+  uint64_t prev_rx_exp_ms;
   bool ready;
 } CryPeer;
 
@@ -31,6 +34,7 @@ typedef struct
   uint8_t n_sid[CRY_NONCE_SID_SZ];
   uint8_t kx_pk[CRY_KX_PUB_SZ];
   uint8_t kx_sk[CRY_KX_SEC_SZ];
+  uint64_t kx_rot_ms;
   CryPeer *peer_arr;
   uint32_t peer_cnt;
   uint32_t peer_cap;
@@ -98,6 +102,7 @@ void cry_set_ibs (Cry *s, const uint8_t mpk[96], const uint8_t sk[48]);
 void cry_free (Cry *s);
 uint64_t cry_cnt_take (Cry *s, uint64_t n);
 const uint8_t *cry_kx_pub (Cry *s);
+void cry_kx_rotate (Cry *s, uint64_t now_ms);
 bool cry_peer_rekey (Cry *s, const uint8_t our_mac[6],
                      const uint8_t peer_mac[6],
                      const uint8_t peer_pk[CRY_KX_PUB_SZ]);

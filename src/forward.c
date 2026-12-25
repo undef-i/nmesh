@@ -209,7 +209,9 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
       is_tiny = (fp.chunk_max < 64U)
                 && is_tcp_syn (frame_pkt + l3_off, frame_len - l3_off);
     }
-  if (!is_tiny && (size_t)vnet_len <= (size_t)fp.max_vnet)
+  size_t meta_len = pkt_vnet_meta_len (relay_vnet, vnet_len);
+  if (!is_tiny && meta_len != 0
+      && vnet_len + meta_len - 1U <= (size_t)fp.max_vnet)
     {
       size_t out_len = 0;
       uint8_t *out_ptr

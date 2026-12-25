@@ -1,7 +1,7 @@
 [common]
 mac = 02:00:00:00:00:01
-# Static addresses for the TAP interface, in CIDR
-# form. May be empty and may repeat.
+# Addresses for the TAP interface, in CIDR form.
+# May be empty and may repeat.
 address = fe80::1/64
 # Identical to the kernel addrgenmode setting.
 # Defaults to eui64.
@@ -12,7 +12,6 @@ port = 49312
 mtu = 1500
 # Base PLPMTU. Minimum 128.
 default_phys_mtu = 128
-# Path MTU probing on or off.
 mtu_probe = enable
 # Enabled transports in order of preference.
 transport = udp,tcp
@@ -29,8 +28,8 @@ peer = 203.0.113.10:49312
 bogon = 169.254.0.0/16
 
 [psk]
-# Used when auth is psk.
-key = correct horse battery staple
+# Used when auth is psk. Generate with nmesh keygen psk.
+key = 000102030405060708090a0b0c0d0e0f101112131415161718191a1b1c1d1e1f
 
 [ibs]
 # Used when auth is ibs.

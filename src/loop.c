@@ -554,7 +554,7 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
         {
           res_arr[i].hdr.pkt_type = PT_IBS_CKIE;
           res_arr[i].hdr.rel_f = 0;
-          res_arr[i].hdr.hop_c = raw[1];
+          res_arr[i].hdr.hop_c = 32;
           res_arr[i].pt = raw + PKT_CH_SZ;
           res_arr[i].pt_len = IBS_CKIE_PL_SZ;
           res_arr[i].dec_res = 0;
@@ -580,7 +580,7 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
                                               ? PT_PING
                                               : PT_PONG;
                 res_arr[i].hdr.rel_f = 0;
-                res_arr[i].hdr.hop_c = raw[1];
+                res_arr[i].hdr.hop_c = 32;
                 res_arr[i].pt = raw + PKT_CH_SZ;
                 res_arr[i].pt_len = pl_sz;
                 res_arr[i].dec_res = 0;
@@ -2307,7 +2307,7 @@ tap_run_get (void)
   if (!tap_run)
     return NULL;
   tap_run->frag_bufs
-      = buf_alloc_align (32, sizeof (*tap_run->frag_bufs) * BATCH_MAX);
+      = buf_alloc_align (32, sizeof (*tap_run->frag_bufs) * 64);
   tap_run->uso_bufs = buf_alloc_align (32,
                                        sizeof (*tap_run->uso_bufs)
                                            * TAP_TSO_PAR_MAX);
@@ -3699,7 +3699,12 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       is_tiny = (chunk_max < 64U)
                 && is_tcp_syn (frame_pkt + l3_off, frame_len - l3_off);
     }
-  if (!is_tiny && __builtin_expect ((size_t)vnet_len <= (size_t)max_vnet, 1))
+  size_t meta_len = pkt_vnet_meta_len (vnet_frame, vnet_len);
+  if (!is_tiny
+      && __builtin_expect (meta_len != 0
+                               && vnet_len + meta_len - 1U
+                                      <= (size_t)max_vnet,
+                           1))
     {
       size_t out_len;
       uint8_t *out_ptr
@@ -3749,7 +3754,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       size_t off = 0;
       while (off < vnet_len)
         {
-          if (!tx_path_lcl.use_tcp && *bc + 1 > BATCH_MAX
+          if (!tx_path_lcl.use_tcp && *bc + 1 > 64
               && !tap_batch_fls (udp, batch_arr, bc,
                                  "udp: batch send failed during frag flush"))
             { cry_key_clr (&key); return false; }
@@ -4872,6 +4877,7 @@ on_tmr (int timer_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
         }
     }
   uint64_t ts = sys_ts ();
+  cry_kx_rotate (cry_ctx, ts);
   udp_err_ev_drain (rt, ts);
   if (cfg->mtu_probe)
     rt_mtu_tk (rt, ts);
