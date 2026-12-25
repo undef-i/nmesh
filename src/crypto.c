@@ -34,6 +34,7 @@ typedef struct
 } AgSt;
 
 static uint8_t ag_sbox[256];
+static uint32_t ag_te[4][256];
 static bool ag_sbox_ok;
 static bool ag_hw;
 
@@ -85,32 +86,38 @@ ag_sbox_init (void)
       v ^= (uint8_t)((inv << 4) | (inv >> 4));
       ag_sbox[i] = (uint8_t)(v ^ 0x63);
     }
+  for (int i = 0; i < 256; i++)
+    {
+      uint8_t a = ag_sbox[i], x = ag_xtime (a), y = (uint8_t)(x ^ a);
+      ag_te[0][i] = (uint32_t)x | (uint32_t)a << 8 | (uint32_t)a << 16
+                    | (uint32_t)y << 24;
+      ag_te[1][i] = (uint32_t)y | (uint32_t)x << 8 | (uint32_t)a << 16
+                    | (uint32_t)a << 24;
+      ag_te[2][i] = (uint32_t)a | (uint32_t)y << 8 | (uint32_t)x << 16
+                    | (uint32_t)a << 24;
+      ag_te[3][i] = (uint32_t)a | (uint32_t)a << 8 | (uint32_t)y << 16
+                    | (uint32_t)x << 24;
+    }
   ag_sbox_ok = true;
 }
 
 static void
 ag_rnd_soft (uint8_t out[16], const uint8_t in[16], const uint8_t k[16])
 {
-  uint8_t t[16], u[16], kk[16];
-  memcpy (kk, k, 16);
-  for (int i = 0; i < 16; i++)
-    t[i] = ag_sbox[in[i]];
-  for (int c = 0; c < 4; c++)
-    for (int r = 0; r < 4; r++)
-      u[4 * c + r] = t[4 * ((c + r) & 3) + r];
+  uint8_t ib[16], kb[16];
+  memcpy (ib, in, 16);
+  memcpy (kb, k, 16);
   for (int c = 0; c < 4; c++)
     {
-      uint8_t a0 = u[4 * c], a1 = u[4 * c + 1], a2 = u[4 * c + 2],
-              a3 = u[4 * c + 3];
-      uint8_t x0 = ag_xtime (a0), x1 = ag_xtime (a1), x2 = ag_xtime (a2),
-              x3 = ag_xtime (a3);
-      out[4 * c] = (uint8_t)(x0 ^ x1 ^ a1 ^ a2 ^ a3);
-      out[4 * c + 1] = (uint8_t)(a0 ^ x1 ^ x2 ^ a2 ^ a3);
-      out[4 * c + 2] = (uint8_t)(a0 ^ a1 ^ x2 ^ x3 ^ a3);
-      out[4 * c + 3] = (uint8_t)(x0 ^ a0 ^ a1 ^ a2 ^ x3);
+      uint32_t v = ag_te[0][ib[4 * c]]
+                   ^ ag_te[1][ib[4 * ((c + 1) & 3) + 1]]
+                   ^ ag_te[2][ib[4 * ((c + 2) & 3) + 2]]
+                   ^ ag_te[3][ib[4 * ((c + 3) & 3) + 3]];
+      uint32_t kw;
+      memcpy (&kw, kb + 4 * c, 4);
+      v ^= kw;
+      memcpy (out + 4 * c, &v, 4);
     }
-  for (int i = 0; i < 16; i++)
-    out[i] ^= kk[i];
 }
 
 #if defined(__x86_64__)
@@ -135,8 +142,15 @@ ag_rnd (uint8_t out[16], const uint8_t in[16], const uint8_t k[16])
 static void
 ag_xor (AgBlk *o, const AgBlk *a, const AgBlk *b)
 {
-  for (int i = 0; i < 16; i++)
-    o->b[i] = (uint8_t)(a->b[i] ^ b->b[i]);
+  uint64_t x, y;
+  memcpy (&x, a->b, 8);
+  memcpy (&y, b->b, 8);
+  x ^= y;
+  memcpy (o->b, &x, 8);
+  memcpy (&x, a->b + 8, 8);
+  memcpy (&y, b->b + 8, 8);
+  x ^= y;
+  memcpy (o->b + 8, &x, 8);
 }
 
 static void
@@ -216,9 +230,17 @@ ag_absorb_ad (AgSt *st, const uint8_t *ad, size_t ad_len)
 static void
 ag_ks (const AgSt *st, AgBlk *o)
 {
-  for (int i = 0; i < 16; i++)
-    o->b[i] = (uint8_t)(st->s[5].b[i] ^ st->s[4].b[i] ^ st->s[1].b[i]
-                        ^ (st->s[2].b[i] & st->s[3].b[i]));
+  for (int h = 0; h < 2; h++)
+    {
+      uint64_t s5, s4, s1, s2, s3, v;
+      memcpy (&s5, st->s[5].b + 8 * h, 8);
+      memcpy (&s4, st->s[4].b + 8 * h, 8);
+      memcpy (&s1, st->s[1].b + 8 * h, 8);
+      memcpy (&s2, st->s[2].b + 8 * h, 8);
+      memcpy (&s3, st->s[3].b + 8 * h, 8);
+      v = s5 ^ s4 ^ s1 ^ (s2 & s3);
+      memcpy (o->b + 8 * h, &v, 8);
+    }
 }
 
 static void
@@ -388,6 +410,233 @@ ag_dec_soft (uint8_t *pt, const uint8_t *ct, size_t ct_len,
       return -1;
     }
   return 0;
+}
+
+
+static void
+ag_init4_soft (AgSt st[4], const uint8_t key[AG_KEY_SZ],
+               const uint8_t *nonce[4])
+{
+  static const uint8_t c0_[16] = { 0x00, 0x01, 0x01, 0x02, 0x03, 0x05,
+                                   0x08, 0x0d, 0x15, 0x22, 0x37, 0x59,
+                                   0x90, 0xe9, 0x79, 0x62 };
+  static const uint8_t c1_[16] = { 0xdb, 0x3d, 0x18, 0x55, 0x6d, 0xc2,
+                                   0x2f, 0xf1, 0x20, 0x11, 0x31, 0x42,
+                                   0x73, 0xb5, 0x28, 0xdd };
+  AgBlk c0, c1, k0, k1;
+  memcpy (c0.b, c0_, 16);
+  memcpy (c1.b, c1_, 16);
+  memcpy (k0.b, key, 16);
+  memcpy (k1.b, key + 16, 16);
+  AgBlk d[4][4];
+  for (int j = 0; j < 4; j++)
+    {
+      AgBlk n0, n1;
+      memcpy (n0.b, nonce[j], 16);
+      memcpy (n1.b, nonce[j] + 16, 16);
+      d[j][0] = k0;
+      d[j][1] = k1;
+      ag_xor (&d[j][2], &k0, &n0);
+      ag_xor (&d[j][3], &k1, &n1);
+      st[j].s[0] = d[j][2];
+      st[j].s[1] = d[j][3];
+      st[j].s[2] = c1;
+      st[j].s[3] = c0;
+      ag_xor (&st[j].s[4], &k0, &c0);
+      ag_xor (&st[j].s[5], &k1, &c1);
+    }
+  for (int i = 0; i < 16; i++)
+    for (int j = 0; j < 4; j++)
+      ag_upd (&st[j], &d[j][i & 3]);
+}
+
+static void
+ag_absorb_ad4_soft (AgSt st[4], const uint8_t *ad[4], const size_t ad_len[4])
+{
+  size_t max_blk = 0;
+  for (int j = 0; j < 4; j++)
+    if ((ad_len[j] + 15) / 16 > max_blk)
+      max_blk = (ad_len[j] + 15) / 16;
+  for (size_t b = 0; b < max_blk; b++)
+    for (int j = 0; j < 4; j++)
+      {
+        size_t i = b * 16;
+        if (i + 16 <= ad_len[j])
+          ag_absorb (&st[j], ad[j] + i);
+        else if (i < ad_len[j])
+          {
+            uint8_t pad[16] = { 0 };
+            memcpy (pad, ad[j] + i, ad_len[j] - i);
+            ag_absorb (&st[j], pad);
+          }
+      }
+}
+
+static void
+ag_mac4_soft (AgSt st[4], uint8_t *mac[4], const size_t ad_len[4],
+              const size_t m_len[4])
+{
+  AgBlk tmp[4];
+  for (int j = 0; j < 4; j++)
+    {
+      uint64_t ab = (uint64_t)ad_len[j] << 3, mb = (uint64_t)m_len[j] << 3;
+      for (int i = 0; i < 8; i++)
+        {
+          tmp[j].b[i] = (uint8_t)(ab >> (8 * i));
+          tmp[j].b[8 + i] = (uint8_t)(mb >> (8 * i));
+        }
+      ag_xor (&tmp[j], &tmp[j], &st[j].s[3]);
+    }
+  for (int i = 0; i < 7; i++)
+    for (int j = 0; j < 4; j++)
+      ag_upd (&st[j], &tmp[j]);
+  for (int j = 0; j < 4; j++)
+    {
+      AgBlk t = st[j].s[0];
+      ag_xor (&t, &t, &st[j].s[1]);
+      ag_xor (&t, &t, &st[j].s[2]);
+      memcpy (mac[j], t.b, 16);
+      t = st[j].s[3];
+      ag_xor (&t, &t, &st[j].s[4]);
+      ag_xor (&t, &t, &st[j].s[5]);
+      memcpy (mac[j] + 16, t.b, 16);
+    }
+}
+
+static void
+ag_enc4_soft (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
+              const uint8_t *pt[4], const size_t pt_len[4],
+              uint8_t *pt2[4], const size_t pt2_len[4],
+              const uint8_t *ad[4], const size_t ad_len[4],
+              const uint8_t *nonce[4], const uint8_t key[AG_KEY_SZ])
+{
+  AgSt st[4];
+  ag_init4_soft (st, key, nonce);
+  ag_absorb_ad4_soft (st, ad, ad_len);
+  size_t tot[4];
+  size_t max_blk = 0;
+  for (int j = 0; j < 4; j++)
+    {
+      tot[j] = pt_len[j] + pt2_len[j];
+      if (tot[j] / 16 > max_blk)
+        max_blk = tot[j] / 16;
+    }
+  for (size_t b = 0; b < max_blk; b++)
+    for (int j = 0; j < 4; j++)
+      if (b < tot[j] / 16)
+        {
+          size_t i = b * 16;
+          AgBlk m, o;
+          if (i + 16 <= pt_len[j])
+            memcpy (m.b, pt[j] + i, 16);
+          else if (i >= pt_len[j])
+            memcpy (m.b, pt2[j] + (i - pt_len[j]), 16);
+          else
+            {
+              memcpy (m.b, pt[j] + i, pt_len[j] - i);
+              memcpy (m.b + (pt_len[j] - i), pt2[j], 16 - (pt_len[j] - i));
+            }
+          ag_ks (&st[j], &o);
+          ag_xor (&o, &o, &m);
+          if (i + 16 <= pt_len[j])
+            memcpy (ct[j] + i, o.b, 16);
+          else if (i >= pt_len[j])
+            memcpy (ct2[j] + (i - pt_len[j]), o.b, 16);
+          else
+            {
+              memcpy (ct[j] + i, o.b, pt_len[j] - i);
+              memcpy (ct2[j], o.b + (pt_len[j] - i), 16 - (pt_len[j] - i));
+            }
+          ag_upd (&st[j], &m);
+        }
+  for (int j = 0; j < 4; j++)
+    if (tot[j] % 16)
+      {
+        size_t i = tot[j] - tot[j] % 16;
+        size_t rem = tot[j] - i;
+        uint8_t pad[16] = { 0 };
+        if (i < pt_len[j])
+          {
+            size_t a = pt_len[j] - i;
+            if (a > rem)
+              a = rem;
+            memcpy (pad, pt[j] + i, a);
+            if (rem > a)
+              memcpy (pad + a, pt2[j], rem - a);
+          }
+        else
+          memcpy (pad, pt2[j] + (i - pt_len[j]), rem);
+        AgBlk m, o;
+        memcpy (m.b, pad, 16);
+        ag_ks (&st[j], &o);
+        ag_xor (&o, &o, &m);
+        if (i < pt_len[j])
+          {
+            size_t a = pt_len[j] - i;
+            if (a > rem)
+              a = rem;
+            memcpy (ct[j] + i, o.b, a);
+            if (rem > a)
+              memcpy (ct2[j], o.b + a, rem - a);
+          }
+        else
+          memcpy (ct2[j] + (i - pt_len[j]), o.b, rem);
+        ag_upd (&st[j], &m);
+      }
+  ag_mac4_soft (st, mac, ad_len, tot);
+}
+
+static void
+ag_dec4_soft (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
+              const uint8_t *mac[4], const uint8_t *ad[4],
+              const size_t ad_len[4], const uint8_t *nonce[4],
+              const uint8_t key[AG_KEY_SZ], int rc[4])
+{
+  AgSt st[4];
+  ag_init4_soft (st, key, nonce);
+  ag_absorb_ad4_soft (st, ad, ad_len);
+  size_t max_blk = 0;
+  for (int j = 0; j < 4; j++)
+    if (ct_len[j] / 16 > max_blk)
+      max_blk = ct_len[j] / 16;
+  for (size_t b = 0; b < max_blk; b++)
+    for (int j = 0; j < 4; j++)
+      if (b < ct_len[j] / 16)
+        {
+          AgBlk cb, m, o;
+          memcpy (cb.b, ct[j] + b * 16, 16);
+          ag_ks (&st[j], &o);
+          ag_xor (&m, &cb, &o);
+          memcpy (pt[j] + b * 16, m.b, 16);
+          ag_upd (&st[j], &m);
+        }
+  for (int j = 0; j < 4; j++)
+    if (ct_len[j] % 16)
+      {
+        size_t i = ct_len[j] - ct_len[j] % 16;
+        uint8_t pad[16] = { 0 };
+        memcpy (pad, ct[j] + i, ct_len[j] % 16);
+        AgBlk cb, m, o;
+        memcpy (cb.b, pad, 16);
+        ag_ks (&st[j], &o);
+        ag_xor (&m, &cb, &o);
+        memcpy (pt[j] + i, m.b, ct_len[j] % 16);
+        memset (m.b + (ct_len[j] % 16), 0, 16 - (ct_len[j] % 16));
+        ag_upd (&st[j], &m);
+      }
+  uint8_t calc[4][AG_MAC_SZ];
+  uint8_t *calc_ptr[4] = { calc[0], calc[1], calc[2], calc[3] };
+  ag_mac4_soft (st, calc_ptr, ad_len, ct_len);
+  for (int j = 0; j < 4; j++)
+    {
+      if (crypto_verify_16 (calc[j], mac[j]) != 0)
+        {
+          memset (pt[j], 0, ct_len[j]);
+          rc[j] = -1;
+        }
+      else
+        rc[j] = 0;
+    }
 }
 
 #if defined(__x86_64__)
@@ -904,13 +1153,8 @@ ag_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
       return;
     }
 #endif
-  for (int j = 0; j < 4; j++)
-    if (pt2_len[j] > 0)
-      ag_enc_soft2 (ct[j], ct2[j], mac[j], pt[j], pt_len[j], pt2[j],
-                    pt2_len[j], nonce[j], key);
-    else
-      ag_enc_soft (ct[j], mac[j], pt[j], pt_len[j], ad[j], ad_len[j],
-                   nonce[j], key);
+  ag_enc4_soft (ct, ct2, mac, pt, pt_len, pt2, pt2_len, ad, ad_len,
+                nonce, key);
 }
 
 static void
@@ -926,9 +1170,7 @@ ag_dec4_det (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
       return;
     }
 #endif
-  for (int j = 0; j < 4; j++)
-    rc[j] = ag_dec_soft (pt[j], ct[j], ct_len[j], mac[j], ad[j], ad_len[j],
-                         nonce[j], key);
+  ag_dec4_soft (pt, ct, ct_len, mac, ad, ad_len, nonce, key, rc);
 }
 
 static void
