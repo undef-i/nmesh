@@ -4,7 +4,7 @@
 #include "ibs.h"
 #include "packet.h"
 #include "tcp.h"
-#include <sodium.h>
+#include "compat.h"
 #include <arpa/inet.h>
 #include <stdbool.h>
 #include <stdint.h>

@@ -4,7 +4,7 @@
 #if defined(__x86_64__)
 #include <cpuid.h>
 #include <immintrin.h>
-#include <sodium.h>
+#include "compat.h"
 
 #define AGV_MAC_SZ 32
 #define AGV_T256 __attribute__ ((target ("avx2,vaes,aes")))

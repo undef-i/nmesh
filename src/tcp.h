@@ -5,7 +5,7 @@ typedef struct Adv Adv;
 #include "crypto.h"
 #include "route.h"
 #include "udp.h"
-#include <sodium.h>
+#include "compat.h"
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>

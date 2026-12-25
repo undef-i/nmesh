@@ -11,7 +11,7 @@
 #include <netdb.h>
 #include <netinet/in.h>
 #include <limits.h>
-#include <sodium.h>
+#include "compat.h"
 #include <stdio.h>
 #include <stdlib.h>
 #if defined(__GLIBC__)

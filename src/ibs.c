@@ -1,6 +1,6 @@
 #include "ibs.h"
 #include <alloca.h>
-#include <sodium.h>
+#include "compat.h"
 #include <string.h>
 #include "blst.h"
 #include "blst_aux.h"

@@ -10,7 +10,7 @@
 #include <errno.h>
 #include <netinet/in.h>
 #include <netinet/tcp.h>
-#include <sodium.h>
+#include "compat.h"
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -280,9 +280,9 @@ tp_wire_derive (TpConn *conn)
   conn->wire_rx_seq = 0;
   conn->wire_tx_seq = 0;
   conn->wire_ready = true;
-  sodium_memzero (seed, sizeof (seed));
-  sodium_memzero (c2s, sizeof (c2s));
-  sodium_memzero (s2c, sizeof (s2c));
+  mem_zero (seed, sizeof (seed));
+  mem_zero (c2s, sizeof (c2s));
+  mem_zero (s2c, sizeof (s2c));
 }
 
 static bool
@@ -342,11 +342,11 @@ tp_wire_rekey_fs (TpConn *conn)
   conn->wire_rx_seq = 0;
   conn->wire_tx_seq = 0;
   conn->wire_fs_ready = true;
-  sodium_memzero (conn->wire_kx_sk, sizeof (conn->wire_kx_sk));
-  sodium_memzero (shared, sizeof (shared));
-  sodium_memzero (seed, sizeof (seed));
-  sodium_memzero (c2s, sizeof (c2s));
-  sodium_memzero (s2c, sizeof (s2c));
+  mem_zero (conn->wire_kx_sk, sizeof (conn->wire_kx_sk));
+  mem_zero (shared, sizeof (shared));
+  mem_zero (seed, sizeof (seed));
+  mem_zero (c2s, sizeof (c2s));
+  mem_zero (s2c, sizeof (s2c));
   return true;
 }
 
@@ -380,8 +380,8 @@ tp_wire_mask (const uint8_t key[TP_WIRE_KEY_SZ], uint64_t seq, uint8_t *buf,
       for (size_t i = 0; i < n; i++)
         buf[off + i] ^= mask[i];
     }
-  sodium_memzero (seed, sizeof (seed));
-  sodium_memzero (mask, sizeof (mask));
+  mem_zero (seed, sizeof (seed));
+  mem_zero (mask, sizeof (mask));
 }
 
 static bool

@@ -24,7 +24,7 @@
 #include <netinet/in.h>
 #include <poll.h>
 #include <signal.h>
-#include <sodium.h>
+#include "compat.h"
 #include <stdbool.h>
 #include <stdio.h>
 #include <stdlib.h>
@@ -818,7 +818,7 @@ keygen_psk (void)
   randombytes_buf (key, sizeof (key));
   char hex[sizeof (key) * 2 + 1];
   hex_enc (key, sizeof (key), hex);
-  sodium_memzero (key, sizeof (key));
+  mem_zero (key, sizeof (key));
   printf ("%s\n", hex);
   return 0;
 }
@@ -896,7 +896,7 @@ keygen_extract (const char *path, const char *mac_str)
 static int
 keygen_run (int argc, char **argv)
 {
-  if (sodium_init () < 0)
+  if (crypto_compat_init () < 0)
     {
       fprintf (stderr, "main: sodium init failed\n");
       return 1;

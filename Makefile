@@ -4,25 +4,33 @@ CC = musl-gcc
 TARGET_NAME = nmesh
 BUILD_DIR = build
 
-LIBSODIUM_DIR = ext/libsodium/src/libsodium
-LIBSODIUM_INC = $(LIBSODIUM_DIR)/include
-LIBSODIUM_SRCS = $(shell find $(LIBSODIUM_DIR) -name "*.c" \
-		-not -path "*/armcrypto/*" \
-		-not -path "*/sandy2x/fe51_ns.c" \
-		-not -path "*/wasm32/*")
 
-SRCS = $(wildcard src/*.c) $(LIBSODIUM_SRCS)
-
-CFLAGS_BASE = -std=gnu11 -Wall -Wextra -pthread -Iext/uthash/src \
-		-DSODIUM_STATIC -DCONFIG_H_IS_NOT_HERE -D_GNU_SOURCE \
-		-march=x86-64 -mtune=native -DMODERN_CHACHA20 -DNATIVE_LITTLE_ENDIAN \
+TARGET_M := $(shell $(CC) -dumpmachine)
+ifneq ($(findstring aarch64,$(TARGET_M)),)
+LIBAEGIS_SRCS = ext/libaegis/src/aegis256/aegis256.c \
+		ext/libaegis/src/aegis256/aegis256_soft.c \
+		ext/libaegis/src/aegis256/aegis256_neon_aes.c \
+		ext/libaegis/src/common/common.c \
+		ext/libaegis/src/common/cpu.c \
+		ext/libaegis/src/common/softaes.c
+ARCH_CFLAGS = -march=armv8-a+crypto -DNATIVE_LITTLE_ENDIAN
+else
+LIBAEGIS_SRCS =
+ARCH_CFLAGS = -march=x86-64 -mtune=native -DMODERN_CHACHA20 -DNATIVE_LITTLE_ENDIAN \
 		-DHAVE_CPUID -DHAVE_MMINTRIN_H -DHAVE_EMMINTRIN_H -DHAVE_PMMINTRIN_H \
 		-DHAVE_TMMINTRIN_H -DHAVE_SMMINTRIN_H -DHAVE_AVXINTRIN_H -DHAVE_AVX2INTRIN_H \
 		-DHAVE_WMMINTRIN_H -DHAVE_IMMINTRIN_H -DHAVE_TI_MODE -DHAVE_GETXBV \
 		-DHAVE_PCLMUL_INTRIN -DHAVE_AVX_INTRIN -DHAVE_ADXINTRIN_H -DHAVE_RDRAND
+endif
 
-CFLAGS_APP = $(CFLAGS_BASE) -Isrc -I$(LIBSODIUM_INC) -I$(LIBSODIUM_INC)/sodium -Iext/blst/bindings
-CFLAGS_LIB = $(CFLAGS_BASE) -I$(LIBSODIUM_INC) -I$(LIBSODIUM_INC)/sodium -Iext/blst/bindings
+SRCS = $(wildcard src/*.c) ext/monocypher/src/monocypher.c $(LIBAEGIS_SRCS)
+
+CFLAGS_BASE = -std=gnu11 -Wall -Wextra -pthread -Iext/uthash/src \
+		-Iext/libaegis/src/include -Iext/libaegis/src/common -Iext/monocypher/src \
+		-D_GNU_SOURCE $(ARCH_CFLAGS)
+
+CFLAGS_APP = $(CFLAGS_BASE) -Isrc -Iext/blst/bindings
+CFLAGS_LIB = $(CFLAGS_BASE) -Iext/blst/bindings
 CFLAGS_DEP = -MMD -MP
 
 LDFLAGS_COMMON = -static -pthread

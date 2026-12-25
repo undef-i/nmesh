@@ -1,11 +1,22 @@
 #include "crypto.h"
 #include "agvaes.h"
-#include <sodium.h>
+#include "compat.h"
 #include <stdatomic.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
+#if defined(__aarch64__)
+#include <sys/auxv.h>
+#include <asm/hwcap.h>
+#include "aegis.h"
+int aegis256_pick_best_implementation (void);
+int aegis128l_pick_best_implementation (void) { return 0; }
+int aegis128x2_pick_best_implementation (void) { return 0; }
+int aegis128x4_pick_best_implementation (void) { return 0; }
+int aegis256x2_pick_best_implementation (void) { return 0; }
+int aegis256x4_pick_best_implementation (void) { return 0; }
+#endif
 
 _Static_assert (CRY_KX_PUB_SZ == crypto_scalarmult_BYTES,
                 "x25519 public key size");
@@ -133,11 +144,7 @@ ag_cpuid_aesni (void)
   unsigned int a, b, c, d;
   if (!__get_cpuid (1, &a, &b, &c, &d))
     return false;
-  if ((c & (bit_AES | bit_AVX | bit_OSXSAVE)) != (bit_AES | bit_AVX | bit_OSXSAVE))
-    return false;
-  unsigned int xlo, xhi;
-  __asm__ volatile ("xgetbv" : "=a" (xlo), "=d" (xhi) : "c" (0));
-  return (xlo & 0x6) == 0x6;
+  return (c & bit_AES) != 0;
 }
 #endif
 
@@ -648,7 +655,7 @@ ag_dec4_soft (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
 }
 
 #if defined(__x86_64__)
-__attribute__ ((target ("aes,avx"))) static inline void
+__attribute__ ((target ("aes"))) static inline void
 agh_upd (__m128i st[6], __m128i d)
 {
   __m128i tmp = st[5];
@@ -660,7 +667,7 @@ agh_upd (__m128i st[6], __m128i d)
   st[0] = _mm_xor_si128 (_mm_aesenc_si128 (tmp, st[0]), d);
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_init (__m128i st[6], const uint8_t key[AG_KEY_SZ],
           const uint8_t nonce[AG_NONCE_SZ])
 {
@@ -693,7 +700,7 @@ agh_init (__m128i st[6], const uint8_t key[AG_KEY_SZ],
     }
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_absorb_ad (__m128i st[6], const uint8_t *ad, size_t ad_len)
 {
   size_t i = 0;
@@ -707,7 +714,7 @@ agh_absorb_ad (__m128i st[6], const uint8_t *ad, size_t ad_len)
     }
 }
 
-__attribute__ ((target ("aes,avx"))) static inline __m128i
+__attribute__ ((target ("aes"))) static inline __m128i
 agh_ks (const __m128i st[6])
 {
   return _mm_xor_si128 (
@@ -715,7 +722,7 @@ agh_ks (const __m128i st[6])
       _mm_and_si128 (st[2], st[3]));
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_mac (__m128i st[6], uint8_t mac[AG_MAC_SZ], uint64_t ad_len,
          uint64_t m_len)
 {
@@ -730,7 +737,7 @@ agh_mac (__m128i st[6], uint8_t mac[AG_MAC_SZ], uint64_t ad_len,
                     _mm_xor_si128 (_mm_xor_si128 (st[5], st[4]), st[3]));
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
 agh_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
              size_t pt_len, const uint8_t *ad, size_t ad_len,
              const uint8_t nonce[AG_NONCE_SZ],
@@ -761,7 +768,7 @@ agh_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
   agh_mac (st, mac, ad_len, pt_len);
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
 agh_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
               const uint8_t *pt, size_t pt_len, uint8_t *pt2, size_t pt2_len,
               const uint8_t nonce[AG_NONCE_SZ],
@@ -835,7 +842,7 @@ agh_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
   agh_mac (st, mac, 0, tot);
 }
 
-__attribute__ ((target ("aes,avx"))) static int
+__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static int
 agh_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
              const uint8_t mac[AG_MAC_SZ], const uint8_t *ad, size_t ad_len,
              const uint8_t nonce[AG_NONCE_SZ],
@@ -874,7 +881,7 @@ agh_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
     }
   return 0;
 }
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_init2 (__m128i st[2][6], const uint8_t key[AG_KEY_SZ],
            const uint8_t *nonce[2])
 {
@@ -911,7 +918,7 @@ agh_init2 (__m128i st[2][6], const uint8_t key[AG_KEY_SZ],
       agh_upd (st[j], d[j][i & 3]);
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_absorb_ad2 (__m128i st[2][6], const uint8_t *ad[2], const size_t ad_len[2])
 {
   size_t max_blk = 0;
@@ -934,7 +941,7 @@ agh_absorb_ad2 (__m128i st[2][6], const uint8_t *ad[2], const size_t ad_len[2])
       }
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_mac2 (__m128i st[2][6], uint8_t *mac[2], const size_t ad_len[2],
           const size_t m_len[2])
 {
@@ -958,7 +965,7 @@ agh_mac2 (__m128i st[2][6], uint8_t *mac[2], const size_t ad_len[2],
     }
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
               const uint8_t *pt[2], const size_t pt_len[2],
               uint8_t *pt2[2], const size_t pt2_len[2],
@@ -1077,7 +1084,7 @@ agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
   agh_mac2 (st, mac, ad_len, tot);
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
               const uint8_t *mac[2], const uint8_t *ad[2],
               const size_t ad_len[2], const uint8_t *nonce[2],
@@ -1130,7 +1137,7 @@ agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
     }
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
 agh_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
               const uint8_t *pt[4], const size_t pt_len[4],
               uint8_t *pt2[4], const size_t pt2_len[4],
@@ -1143,7 +1150,7 @@ agh_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
                 pt2_len + 2, ad + 2, ad_len + 2, nonce + 2, key);
 }
 
-__attribute__ ((target ("aes,avx"))) static void
+__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
 agh_dec4_det (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
               const uint8_t *mac[4], const uint8_t *ad[4],
               const size_t ad_len[4], const uint8_t *nonce[4],
@@ -1167,6 +1174,13 @@ ag_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
       agh_enc_det (ct, mac, pt, pt_len, ad, ad_len, nonce, key);
       return;
     }
+#elif defined(__aarch64__)
+  if (ag_hw)
+    {
+      aegis256_encrypt_detached (ct, mac, AG_MAC_SZ, pt, pt_len, ad,
+                                 ad_len, nonce, key);
+      return;
+    }
 #endif
   ag_enc_soft (ct, mac, pt, pt_len, ad, ad_len, nonce, key);
 }
@@ -1180,6 +1194,21 @@ ag_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
 #if defined(__x86_64__)
   if (ag_hw)
     return agh_dec_det (pt, ct, ct_len, mac, ad, ad_len, nonce, key);
+#elif defined(__aarch64__)
+  if (ag_hw)
+    {
+      aegis256_state st;
+      uint8_t calc[AG_MAC_SZ];
+      aegis256_state_init (&st, ad, ad_len, nonce, key);
+      (void)aegis256_state_decrypt_update (&st, pt, ct, ct_len);
+      aegis256_state_encrypt_final (&st, calc, AG_MAC_SZ);
+      if (crypto_verify_16 (calc, mac) != 0)
+        {
+          mem_zero (pt, ct_len);
+          return -1;
+        }
+      return 0;
+    }
 #endif
   return ag_dec_soft (pt, ct, ct_len, mac, ad, ad_len, nonce, key);
 }
@@ -1194,6 +1223,16 @@ ag_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
   if (ag_hw)
     {
       agh_enc_det2 (ct, ct2, mac, pt, pt_len, pt2, pt2_len, nonce, key);
+      return;
+    }
+#elif defined(__aarch64__)
+  if (ag_hw)
+    {
+      aegis256_state st;
+      aegis256_state_init (&st, NULL, 0, nonce, key);
+      aegis256_state_encrypt_update (&st, ct, pt, pt_len);
+      aegis256_state_encrypt_update (&st, ct2, pt2, pt2_len);
+      aegis256_state_encrypt_final (&st, mac, AG_MAC_SZ);
       return;
     }
 #endif
@@ -1221,6 +1260,20 @@ ag_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
       return;
     }
 #endif
+#if defined(__aarch64__)
+  if (ag_hw)
+    {
+      for (int j = 0; j < 4; j++)
+        {
+          aegis256_state st;
+          aegis256_state_init (&st, ad[j], ad_len[j], nonce[j], key);
+          aegis256_state_encrypt_update (&st, ct[j], pt[j], pt_len[j]);
+          aegis256_state_encrypt_update (&st, ct2[j], pt2[j], pt2_len[j]);
+          aegis256_state_encrypt_final (&st, mac[j], AG_MAC_SZ);
+        }
+      return;
+    }
+#endif
   ag_enc4_soft (ct, ct2, mac, pt, pt_len, pt2, pt2_len, ad, ad_len,
                 nonce, key);
 }
@@ -1240,6 +1293,27 @@ ag_dec4_det (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
   if (ag_hw)
     {
       agh_dec4_det (pt, ct, ct_len, mac, ad, ad_len, nonce, key, rc);
+      return;
+    }
+#endif
+#if defined(__aarch64__)
+  if (ag_hw)
+    {
+      for (int j = 0; j < 4; j++)
+        {
+          aegis256_state st;
+          uint8_t calc[AG_MAC_SZ];
+          aegis256_state_init (&st, ad[j], ad_len[j], nonce[j], key);
+          (void)aegis256_state_decrypt_update (&st, pt[j], ct[j], ct_len[j]);
+          aegis256_state_encrypt_final (&st, calc, AG_MAC_SZ);
+          if (crypto_verify_16 (calc, mac[j]) != 0)
+            {
+              mem_zero (pt[j], ct_len[j]);
+              rc[j] = -1;
+            }
+          else
+            rc[j] = 0;
+        }
       return;
     }
 #endif
@@ -1339,16 +1413,20 @@ cry_enc_cnt_key (const uint8_t key[32], const uint8_t sid[CRY_NONCE_SID_SZ],
 int
 cry_init (Cry *s, const uint8_t psk[32], bool auth_ibs)
 {
-  if (sodium_init () < 0)
+  if (crypto_compat_init () < 0)
     return -1;
   ag_sbox_init ();
 #if defined(__x86_64__)
   ag_hw = ag_cpuid_aesni ();
+#elif defined(__aarch64__)
+  ag_hw = (getauxval (AT_HWCAP) & HWCAP_AES) != 0;
+  if (ag_hw)
+    aegis256_pick_best_implementation ();
 #endif
   ag_vaes_w = ag_vaes_init (&ag_vaes_enc4, &ag_vaes_dec4);
   int has_aesni = ag_hw ? 1 : 0;
-  int has_pclmul = sodium_runtime_has_pclmul ();
-  int has_avx = sodium_runtime_has_avx ();
+  int has_pclmul = cpu_has_pclmul ();
+  int has_avx = cpu_has_avx ();
   s->auth_ibs = auth_ibs;
   if (auth_ibs)
     randombytes_buf (s->key, sizeof (s->key));
@@ -1382,7 +1460,7 @@ cry_set_ibs (Cry *s, const uint8_t mpk[96], const uint8_t sk[48])
   memcpy (seed + 16U, mpk, IBS_MPK_SZ);
   memcpy (seed + 16U + IBS_MPK_SZ, sk, IBS_SK_SZ);
   crypto_generichash (s->key, sizeof (s->key), seed, sizeof (seed), NULL, 0);
-  sodium_memzero (seed, sizeof (seed));
+  mem_zero (seed, sizeof (seed));
 }
 
 void
@@ -1392,15 +1470,15 @@ cry_free (Cry *s)
     return;
   pthread_mutex_lock (&s->mtx);
   if (s->peer_arr)
-    sodium_memzero (s->peer_arr, sizeof (*s->peer_arr) * s->peer_cap);
+    mem_zero (s->peer_arr, sizeof (*s->peer_arr) * s->peer_cap);
   free (s->peer_arr);
   s->peer_arr = NULL;
   s->peer_cnt = 0;
   s->peer_cap = 0;
-  sodium_memzero (s->kx_sk, sizeof (s->kx_sk));
-  sodium_memzero (s->key, sizeof (s->key));
-  sodium_memzero (s->ibs_sk, sizeof (s->ibs_sk));
-  sodium_memzero (s->n_sid, sizeof (s->n_sid));
+  mem_zero (s->kx_sk, sizeof (s->kx_sk));
+  mem_zero (s->key, sizeof (s->key));
+  mem_zero (s->ibs_sk, sizeof (s->ibs_sk));
+  mem_zero (s->n_sid, sizeof (s->n_sid));
   pthread_mutex_unlock (&s->mtx);
   pthread_mutex_destroy (&s->mtx);
 }
@@ -1435,7 +1513,7 @@ cry_kx_rotate (Cry *s, uint64_t now_ms)
     s->kx_rot_ms = now_ms;
   else if (now_ms >= s->kx_rot_ms + 120000ULL)
     {
-      sodium_memzero (s->kx_sk, sizeof (s->kx_sk));
+      mem_zero (s->kx_sk, sizeof (s->kx_sk));
       randombytes_buf (s->kx_sk, CRY_KX_SEC_SZ);
       crypto_scalarmult_base (s->kx_pk, s->kx_sk);
       s->kx_rot_ms = now_ms;
@@ -1517,12 +1595,12 @@ cry_peer_rekey (Cry *s, const uint8_t our_mac[6],
     }
   pthread_mutex_unlock (&s->mtx);
 
-  sodium_memzero (shared, sizeof (shared));
-  sodium_memzero (seed, sizeof (seed));
-  sodium_memzero (low_to_high, sizeof (low_to_high));
-  sodium_memzero (high_to_low, sizeof (high_to_low));
-  sodium_memzero (low_to_high_sid, sizeof (low_to_high_sid));
-  sodium_memzero (high_to_low_sid, sizeof (high_to_low_sid));
+  mem_zero (shared, sizeof (shared));
+  mem_zero (seed, sizeof (seed));
+  mem_zero (low_to_high, sizeof (low_to_high));
+  mem_zero (high_to_low, sizeof (high_to_low));
+  mem_zero (low_to_high_sid, sizeof (low_to_high_sid));
+  mem_zero (high_to_low_sid, sizeof (high_to_low_sid));
   return p != NULL;
 }
 
@@ -1620,7 +1698,7 @@ void
 cry_key_clr (CryKey *k)
 {
   if (k)
-    sodium_memzero (k, sizeof (*k));
+    mem_zero (k, sizeof (*k));
 }
 
 int
@@ -1775,7 +1853,7 @@ cry_peer_drop (Cry *s, const uint8_t peer_mac[6])
     {
       if (memcmp (s->peer_arr[i].mac, peer_mac, 6) != 0)
         continue;
-      sodium_memzero (&s->peer_arr[i], sizeof (CryPeer));
+      mem_zero (&s->peer_arr[i], sizeof (CryPeer));
       if (i + 1 < s->peer_cnt)
         s->peer_arr[i] = s->peer_arr[s->peer_cnt - 1];
       s->peer_cnt--;
