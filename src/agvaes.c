@@ -496,7 +496,6 @@ agv512_blend (__m512i old_v, __m512i new_v, agv512_mask_t m)
       {                                                                       \
         if (crypto_verify_16 (calc[j], mac[j]) != 0)                          \
           {                                                                   \
-            memset (pt[j], 0, ct_len[j]);                                     \
             rc[j] = -1;                                                       \
           }                                                                   \
         else                                                                  \

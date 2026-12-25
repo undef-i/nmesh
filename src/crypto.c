@@ -421,7 +421,6 @@ ag_dec_soft (uint8_t *pt, const uint8_t *ct, size_t ct_len,
   ag_mac (&st, calc, ad_len, ct_len);
   if (crypto_verify_16 (calc, mac) != 0)
     {
-      memset (pt, 0, ct_len);
       return -1;
     }
   return 0;
@@ -646,7 +645,6 @@ ag_dec4_soft (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
     {
       if (crypto_verify_16 (calc[j], mac[j]) != 0)
         {
-          memset (pt[j], 0, ct_len[j]);
           rc[j] = -1;
         }
       else
@@ -876,7 +874,6 @@ agh_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
   agh_mac (st, calc, ad_len, ct_len);
   if (crypto_verify_16 (calc, mac) != 0)
     {
-      memset (pt, 0, ct_len);
       return -1;
     }
   return 0;
@@ -977,17 +974,44 @@ agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
   agh_absorb_ad2 (st, ad, ad_len);
   if (!pt2_len[0] && !pt2_len[1] && pt_len[0] == pt_len[1])
     {
+      __m128i a0 = st[0][0], a1 = st[0][1], a2 = st[0][2], a3 = st[0][3],
+              a4 = st[0][4], a5 = st[0][5];
+      __m128i b0 = st[1][0], b1 = st[1][1], b2 = st[1][2], b3 = st[1][3],
+              b4 = st[1][4], b5 = st[1][5];
       size_t len = pt_len[0];
       size_t i = 0;
       for (; i + 16 <= len; i += 16)
-        for (int j = 0; j < 2; j++)
-          {
-            __m128i m = _mm_loadu_si128 (
-                (const __m128i *)(const void *)(pt[j] + i));
-            _mm_storeu_si128 ((__m128i *)(void *)(ct[j] + i),
-                              _mm_xor_si128 (agh_ks (st[j]), m));
-            agh_upd (st[j], m);
-          }
+        {
+          __m128i ma = _mm_loadu_si128 (
+              (const __m128i *)(const void *)(pt[0] + i));
+          __m128i mb = _mm_loadu_si128 (
+              (const __m128i *)(const void *)(pt[1] + i));
+          _mm_storeu_si128 (
+              (__m128i *)(void *)(ct[0] + i),
+              _mm_xor_si128 (_mm_xor_si128 (_mm_xor_si128 (a5, a4), a1),
+                             _mm_xor_si128 (_mm_and_si128 (a2, a3), ma)));
+          _mm_storeu_si128 (
+              (__m128i *)(void *)(ct[1] + i),
+              _mm_xor_si128 (_mm_xor_si128 (_mm_xor_si128 (b5, b4), b1),
+                             _mm_xor_si128 (_mm_and_si128 (b2, b3), mb)));
+          __m128i ta = a5, tb = b5;
+          a5 = _mm_aesenc_si128 (a4, a5);
+          b5 = _mm_aesenc_si128 (b4, b5);
+          a4 = _mm_aesenc_si128 (a3, a4);
+          b4 = _mm_aesenc_si128 (b3, b4);
+          a3 = _mm_aesenc_si128 (a2, a3);
+          b3 = _mm_aesenc_si128 (b2, b3);
+          a2 = _mm_aesenc_si128 (a1, a2);
+          b2 = _mm_aesenc_si128 (b1, b2);
+          a1 = _mm_aesenc_si128 (a0, a1);
+          b1 = _mm_aesenc_si128 (b0, b1);
+          a0 = _mm_xor_si128 (_mm_aesenc_si128 (ta, a0), ma);
+          b0 = _mm_xor_si128 (_mm_aesenc_si128 (tb, b0), mb);
+        }
+      st[0][0] = a0; st[0][1] = a1; st[0][2] = a2;
+      st[0][3] = a3; st[0][4] = a4; st[0][5] = a5;
+      st[1][0] = b0; st[1][1] = b1; st[1][2] = b2;
+      st[1][3] = b3; st[1][4] = b4; st[1][5] = b5;
       for (int j = 0; j < 2; j++)
         if (len % 16)
           {
@@ -1093,6 +1117,76 @@ agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
   __m128i st[2][6];
   agh_init2 (st, key, nonce);
   agh_absorb_ad2 (st, ad, ad_len);
+  if (ct_len[0] == ct_len[1])
+    {
+      __m128i a0 = st[0][0], a1 = st[0][1], a2 = st[0][2], a3 = st[0][3],
+              a4 = st[0][4], a5 = st[0][5];
+      __m128i b0 = st[1][0], b1 = st[1][1], b2 = st[1][2], b3 = st[1][3],
+              b4 = st[1][4], b5 = st[1][5];
+      size_t len = ct_len[0];
+      size_t i = 0;
+      for (; i + 16 <= len; i += 16)
+        {
+          __m128i ca = _mm_loadu_si128 (
+              (const __m128i *)(const void *)(ct[0] + i));
+          __m128i cb = _mm_loadu_si128 (
+              (const __m128i *)(const void *)(ct[1] + i));
+          __m128i ma = _mm_xor_si128 (
+              ca, _mm_xor_si128 (_mm_xor_si128 (_mm_xor_si128 (a5, a4), a1),
+                                 _mm_and_si128 (a2, a3)));
+          __m128i mb = _mm_xor_si128 (
+              cb, _mm_xor_si128 (_mm_xor_si128 (_mm_xor_si128 (b5, b4), b1),
+                                 _mm_and_si128 (b2, b3)));
+          _mm_storeu_si128 ((__m128i *)(void *)(pt[0] + i), ma);
+          _mm_storeu_si128 ((__m128i *)(void *)(pt[1] + i), mb);
+          __m128i ta = a5, tb = b5;
+          a5 = _mm_aesenc_si128 (a4, a5);
+          b5 = _mm_aesenc_si128 (b4, b5);
+          a4 = _mm_aesenc_si128 (a3, a4);
+          b4 = _mm_aesenc_si128 (b3, b4);
+          a3 = _mm_aesenc_si128 (a2, a3);
+          b3 = _mm_aesenc_si128 (b2, b3);
+          a2 = _mm_aesenc_si128 (a1, a2);
+          b2 = _mm_aesenc_si128 (b1, b2);
+          a1 = _mm_aesenc_si128 (a0, a1);
+          b1 = _mm_aesenc_si128 (b0, b1);
+          a0 = _mm_xor_si128 (_mm_aesenc_si128 (ta, a0), ma);
+          b0 = _mm_xor_si128 (_mm_aesenc_si128 (tb, b0), mb);
+        }
+      st[0][0] = a0; st[0][1] = a1; st[0][2] = a2;
+      st[0][3] = a3; st[0][4] = a4; st[0][5] = a5;
+      st[1][0] = b0; st[1][1] = b1; st[1][2] = b2;
+      st[1][3] = b3; st[1][4] = b4; st[1][5] = b5;
+      for (int j = 0; j < 2; j++)
+        if (len % 16)
+          {
+            uint8_t pad[16] = { 0 };
+            memcpy (pad, ct[j] + i, len % 16);
+            __m128i cb2
+                = _mm_loadu_si128 ((const __m128i *)(const void *)pad);
+            __m128i m = _mm_xor_si128 (cb2, agh_ks (st[j]));
+            uint8_t out[16];
+            _mm_storeu_si128 ((__m128i *)(void *)out, m);
+            memcpy (pt[j] + i, out, len % 16);
+            for (size_t t = len % 16; t < 16; t++)
+              out[t] = 0;
+            agh_upd (st[j],
+                     _mm_loadu_si128 ((const __m128i *)(const void *)out));
+          }
+      uint8_t calc[2][AG_MAC_SZ];
+      uint8_t *calc_ptr[2] = { calc[0], calc[1] };
+      agh_mac2 (st, calc_ptr, ad_len, ct_len);
+      for (int j = 0; j < 2; j++)
+        {
+          if (crypto_verify_16 (calc[j], mac[j]) != 0)
+            {
+              rc[j] = -1;
+            }
+          else
+            rc[j] = 0;
+        }
+      return;
+    }
   size_t max_blk = 0;
   for (int j = 0; j < 2; j++)
     if (ct_len[j] / 16 > max_blk)
@@ -1129,7 +1223,6 @@ agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
     {
       if (crypto_verify_16 (calc[j], mac[j]) != 0)
         {
-          memset (pt[j], 0, ct_len[j]);
           rc[j] = -1;
         }
       else
@@ -1204,7 +1297,6 @@ ag_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
       aegis256_state_encrypt_final (&st, calc, AG_MAC_SZ);
       if (crypto_verify_16 (calc, mac) != 0)
         {
-          mem_zero (pt, ct_len);
           return -1;
         }
       return 0;
@@ -1308,7 +1400,6 @@ ag_dec4_det (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
           aegis256_state_encrypt_final (&st, calc, AG_MAC_SZ);
           if (crypto_verify_16 (calc, mac[j]) != 0)
             {
-              mem_zero (pt[j], ct_len[j]);
               rc[j] = -1;
             }
           else
