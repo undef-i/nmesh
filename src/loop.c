@@ -123,13 +123,11 @@ udp_ep_upd (int epfd, int udp_fd, bool w_want, bool *w_watch)
     }
 }
 
-#define TAP_Q_PROC_MAX 32
 #define TAP_FP_TTL_MS 200ULL
 
 static void tap_note_tx (int note_fd);
 static void tap_note_rx (int note_fd);
 static void tap_pipe_stop_wake (TapPipe *tap_pipe);
-static void *tap_read_loop (void *arg);
 static void *tap_loop (void *arg);
 static bool ctrl_pkt_is (uint8_t pkt_type);
 static bool tap_tx_use_tcp (const Rt *rt, const Cfg *cfg,
@@ -149,6 +147,7 @@ typedef struct LoopRxCtx
   uint8_t id_mac[6];
   bool has_id;
   bool direct;
+  bool zc_ok;
 } LoopRxCtx;
 static bool on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src,
                           void *arg);
@@ -191,51 +190,6 @@ cpu_aff_avail_cnt (void)
   return cpu_aff_collect (NULL, 0);
 }
 
-static uint32_t
-cpu_aff_mix64 (uint64_t x)
-{
-  x ^= x >> 33;
-  x *= 0xff51afd7ed558ccdULL;
-  x ^= x >> 33;
-  x *= 0xc4ceb9fe1a85ec53ULL;
-  x ^= x >> 33;
-  return (uint32_t)(x ^ (x >> 32));
-}
-
-static void
-tap_pipe_pin_thread (pthread_t tid, int cpu)
-{
-  cpu_set_t set;
-  CPU_ZERO (&set);
-  CPU_SET (cpu, &set);
-  (void)pthread_setaffinity_np (tid, sizeof (set), &set);
-}
-
-static void
-tap_pipe_pin_auto (TapPipe *tap_pipe)
-{
-  if (!tap_pipe)
-    return;
-  int cpu_arr[CPU_SETSIZE];
-  int cpu_cnt = cpu_aff_collect (cpu_arr, CPU_SETSIZE);
-  if (cpu_cnt <= 1)
-    return;
-  if (cpu_cnt > CPU_SETSIZE)
-    cpu_cnt = CPU_SETSIZE;
-
-  uint64_t seed = tap_pipe->sid ^ ((uint64_t)(uint32_t)getpid () << 32)
-                  ^ (uint64_t)(uintptr_t)tap_pipe;
-  int base = (int)(cpu_aff_mix64 (seed) % (uint32_t)cpu_cnt);
-  int step = (cpu_cnt > 2) ? (cpu_cnt / 2) : 1;
-  int read_cpu = cpu_arr[base];
-  int work_cpu = cpu_arr[(base + step) % cpu_cnt];
-  if (read_cpu == work_cpu)
-    work_cpu = cpu_arr[(base + 1) % cpu_cnt];
-
-  tap_pipe_pin_thread (tap_pipe->tid_arr[0], read_cpu);
-  tap_pipe_pin_thread (tap_pipe->tid_arr[1], work_cpu);
-}
-
 int
 tap_pipe_init (TapPipe *tap_pipe, int tap_fd, Udp *udp, Cry *cry_ctx,
                uint64_t sid)
@@ -246,20 +200,17 @@ tap_pipe_init (TapPipe *tap_pipe, int tap_fd, Udp *udp, Cry *cry_ctx,
   rt_init (&tap_pipe->rt);
   tap_pipe->tap_fd = tap_fd;
   tap_pipe->note_fd = -1;
+  tap_pipe->wake_fd = -1;
   tap_pipe->stop_fd = -1;
   tap_pipe->note_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
+  tap_pipe->wake_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
   tap_pipe->stop_fd = eventfd (0, EFD_NONBLOCK | EFD_CLOEXEC);
   tap_pipe->udp = udp;
   tap_pipe->cry_ctx = cry_ctx;
   tap_pipe->sid = sid;
-  tap_pipe->q_arr = calloc (BATCH_MAX, sizeof (*tap_pipe->q_arr));
-  if (!tap_pipe->q_arr)
-    {
-      tap_pipe_free (tap_pipe);
-      return -1;
-    }
   atomic_init (&tap_pipe->stop_req, false);
-  if (tap_pipe->note_fd < 0 || tap_pipe->stop_fd < 0)
+  if (tap_pipe->note_fd < 0 || tap_pipe->wake_fd < 0
+      || tap_pipe->stop_fd < 0)
     {
       tap_pipe_free (tap_pipe);
       return -1;
@@ -270,24 +221,6 @@ tap_pipe_init (TapPipe *tap_pipe, int tap_fd, Udp *udp, Cry *cry_ctx,
       return -1;
     }
   tap_pipe->snap_lk_init = true;
-  if (pthread_mutex_init (&tap_pipe->q_mtx, NULL) != 0)
-    {
-      tap_pipe_free (tap_pipe);
-      return -1;
-    }
-  tap_pipe->q_mtx_init = true;
-  if (pthread_cond_init (&tap_pipe->q_ne, NULL) != 0)
-    {
-      tap_pipe_free (tap_pipe);
-      return -1;
-    }
-  tap_pipe->q_ne_init = true;
-  if (pthread_cond_init (&tap_pipe->q_nf, NULL) != 0)
-    {
-      tap_pipe_free (tap_pipe);
-      return -1;
-    }
-  tap_pipe->q_nf_init = true;
   return 0;
 }
 
@@ -300,12 +233,9 @@ tap_pipe_note_fd_get (const TapPipe *tap_pipe)
 static void
 tap_pipe_kick (TapPipe *tap_pipe)
 {
-  if (!tap_pipe)
-    return;
-  pthread_mutex_lock (&tap_pipe->q_mtx);
-  if (tap_pipe->q_cnt > 0)
-    pthread_cond_signal (&tap_pipe->q_ne);
-  pthread_mutex_unlock (&tap_pipe->q_mtx);
+  uint64_t one = 1;
+  if (tap_pipe && tap_pipe->wake_fd >= 0)
+    (void)write (tap_pipe->wake_fd, &one, sizeof (one));
 }
 
 static TapPipe *g_tap_pipe_drn;
@@ -371,19 +301,9 @@ tap_pipe_start (TapPipe *tap_pipe)
 {
   if (!tap_pipe)
     return -1;
-  if (nm_thread_start (&tap_pipe->tid_arr[0], tap_read_loop, tap_pipe)
-      != 0)
+  if (nm_thread_start (&tap_pipe->tid, tap_loop, tap_pipe) != 0)
     return -1;
-  tap_pipe->tid_on[0] = true;
-  if (nm_thread_start (&tap_pipe->tid_arr[1], tap_loop, tap_pipe) != 0)
-    {
-      tap_pipe_stop_wake (tap_pipe);
-      pthread_join (tap_pipe->tid_arr[0], NULL);
-      tap_pipe->tid_on[0] = false;
-      return -1;
-    }
-  tap_pipe->tid_on[1] = true;
-  tap_pipe_pin_auto (tap_pipe);
+  tap_pipe->tid_on = true;
   return 0;
 }
 
@@ -421,28 +341,17 @@ tap_pipe_stop (TapPipe *tap_pipe)
   if (!tap_pipe)
     return;
   atomic_store_explicit (&tap_pipe->stop_req, true, memory_order_release);
-  if (tap_pipe->q_mtx_init)
-    {
-      pthread_mutex_lock (&tap_pipe->q_mtx);
-      pthread_cond_broadcast (&tap_pipe->q_ne);
-      pthread_cond_broadcast (&tap_pipe->q_nf);
-      pthread_mutex_unlock (&tap_pipe->q_mtx);
-    }
   tap_pipe_stop_wake (tap_pipe);
+  tap_pipe_kick (tap_pipe);
 }
 
 void
 tap_pipe_join (TapPipe *tap_pipe)
 {
-  if (!tap_pipe)
+  if (!tap_pipe || !tap_pipe->tid_on)
     return;
-  for (int i = 0; i < 2; i++)
-    {
-      if (!tap_pipe->tid_on[i])
-        continue;
-      pthread_join (tap_pipe->tid_arr[i], NULL);
-      tap_pipe->tid_on[i] = false;
-    }
+  pthread_join (tap_pipe->tid, NULL);
+  tap_pipe->tid_on = false;
 }
 
 void
@@ -454,23 +363,6 @@ tap_pipe_free (TapPipe *tap_pipe)
   tap_pipe_join (tap_pipe);
   rt_free (&tap_pipe->rt);
   cfg_free (&tap_pipe->cfg);
-  free (tap_pipe->q_arr);
-  tap_pipe->q_arr = NULL;
-  if (tap_pipe->q_nf_init)
-    {
-      pthread_cond_destroy (&tap_pipe->q_nf);
-      tap_pipe->q_nf_init = false;
-    }
-  if (tap_pipe->q_ne_init)
-    {
-      pthread_cond_destroy (&tap_pipe->q_ne);
-      tap_pipe->q_ne_init = false;
-    }
-  if (tap_pipe->q_mtx_init)
-    {
-      pthread_mutex_destroy (&tap_pipe->q_mtx);
-      tap_pipe->q_mtx_init = false;
-    }
   if (tap_pipe->snap_lk_init)
     {
       pthread_rwlock_destroy (&tap_pipe->snap_lk);
@@ -481,6 +373,11 @@ tap_pipe_free (TapPipe *tap_pipe)
       close (tap_pipe->stop_fd);
       tap_pipe->stop_fd = -1;
     }
+  if (tap_pipe->wake_fd >= 0)
+    {
+      close (tap_pipe->wake_fd);
+      tap_pipe->wake_fd = -1;
+    }
   if (tap_pipe->note_fd >= 0)
     {
       close (tap_pipe->note_fd);
@@ -489,136 +386,43 @@ tap_pipe_free (TapPipe *tap_pipe)
 }
 
 static void *
-tap_read_loop (void *arg)
+tap_loop (void *arg)
 {
   TapPipe *tap_pipe = arg;
-  struct pollfd pfd_arr[2];
+  struct pollfd pfd_arr[3];
   memset (pfd_arr, 0, sizeof (pfd_arr));
   pfd_arr[0].fd = tap_pipe->tap_fd;
   pfd_arr[0].events = POLLIN;
-  pfd_arr[1].fd = tap_pipe->stop_fd;
+  pfd_arr[1].fd = tap_pipe->wake_fd;
   pfd_arr[1].events = POLLIN;
+  pfd_arr[2].fd = tap_pipe->stop_fd;
+  pfd_arr[2].events = POLLIN;
   for (;;)
     {
-      int rc = poll (pfd_arr, 2, -1);
+      pfd_arr[0].events = udp_w_want (tap_pipe->udp) ? 0 : POLLIN;
+      int rc = poll (pfd_arr, 3, -1);
       if (rc < 0)
         {
           if (errno == EINTR)
             continue;
           break;
         }
+      if (atomic_load_explicit (&tap_pipe->stop_req, memory_order_acquire))
+        break;
       if ((pfd_arr[1].revents & POLLIN) != 0)
-        {
-          tap_note_rx (tap_pipe->stop_fd);
-          break;
-        }
+        tap_note_rx (tap_pipe->wake_fd);
       if ((pfd_arr[0].revents & (POLLERR | POLLHUP | POLLNVAL)) != 0)
         break;
       if ((pfd_arr[0].revents & POLLIN) == 0)
         continue;
-      for (;;)
-        {
-          pthread_mutex_lock (&tap_pipe->q_mtx);
-          while (!atomic_load_explicit (&tap_pipe->stop_req,
-                                        memory_order_acquire)
-                 && tap_pipe->q_cnt >= TAP_Q_PROC_MAX)
-            pthread_cond_wait (&tap_pipe->q_nf, &tap_pipe->q_mtx);
-          if (atomic_load_explicit (&tap_pipe->stop_req, memory_order_acquire))
-            {
-              pthread_mutex_unlock (&tap_pipe->q_mtx);
-              return NULL;
-            }
-          uint32_t idx = tap_pipe->q_tail;
-          pthread_mutex_unlock (&tap_pipe->q_mtx);
-
-          ssize_t n = read (tap_pipe->tap_fd, tap_pipe->q_arr[idx].buf + TAP_HR,
-                            TAP_F_MAX);
-          if (n <= 0)
-            {
-              if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
-                break;
-              return NULL;
-            }
-          if (n <= VNET_HL)
-            continue;
-
-          pthread_mutex_lock (&tap_pipe->q_mtx);
-          tap_pipe->q_arr[idx].len = (size_t)n;
-          tap_pipe->q_tail = (tap_pipe->q_tail + 1U) % BATCH_MAX;
-          tap_pipe->q_cnt++;
-          pthread_cond_signal (&tap_pipe->q_ne);
-          pthread_mutex_unlock (&tap_pipe->q_mtx);
-        }
-    }
-  return NULL;
-}
-
-static void *
-tap_loop (void *arg)
-{
-  TapPipe *tap_pipe = arg;
-  uint32_t idx_arr[TAP_Q_PROC_MAX];
-  for (;;)
-    {
-      pthread_mutex_lock (&tap_pipe->q_mtx);
-      while (!atomic_load_explicit (&tap_pipe->stop_req, memory_order_acquire)
-             && tap_pipe->q_cnt == 0)
-        pthread_cond_wait (&tap_pipe->q_ne, &tap_pipe->q_mtx);
-      if (atomic_load_explicit (&tap_pipe->stop_req, memory_order_acquire)
-          && tap_pipe->q_cnt == 0)
-        {
-          pthread_mutex_unlock (&tap_pipe->q_mtx);
-          break;
-        }
-      int take_cnt = (tap_pipe->q_cnt < TAP_Q_PROC_MAX) ? (int)tap_pipe->q_cnt
-                                                        : TAP_Q_PROC_MAX;
-      for (int i = 0; i < take_cnt; i++)
-        idx_arr[i] = (tap_pipe->q_head + (uint32_t)i) % BATCH_MAX;
-      pthread_mutex_unlock (&tap_pipe->q_mtx);
-
       pthread_rwlock_rdlock (&tap_pipe->snap_lk);
-      uint64_t now = sys_ts ();
-      bool tap_ok = true;
-      int done_cnt = 0;
       tp_batch_begin ();
-      while (done_cnt < take_cnt && !udp_w_want (tap_pipe->udp))
-        {
-          uint32_t idx = idx_arr[done_cnt];
-          tap_ok = tap_frame_tx (tap_pipe->tap_fd, tap_pipe->udp,
-                                 tap_pipe->cry_ctx, &tap_pipe->rt,
-                                 &tap_pipe->cfg, tap_pipe->sid, now,
-                                 tap_pipe->q_arr[idx].buf + TAP_HR,
-                                 tap_pipe->q_arr[idx].len);
-          if (!tap_ok)
-            break;
-          done_cnt++;
-          if (tp_tx_pending ())
-            break;
-        }
-      bool flush_ok = tap_frame_flush (tap_pipe->udp);
-      bool want_w = udp_w_want (tap_pipe->udp);
-      pthread_rwlock_unlock (&tap_pipe->snap_lk);
+      on_tap (tap_pipe->tap_fd, tap_pipe->udp, tap_pipe->cry_ctx,
+              &tap_pipe->rt, &tap_pipe->cfg, tap_pipe->sid, sys_ts ());
       tp_batch_end ();
-
-      if (done_cnt > 0)
-        {
-          pthread_mutex_lock (&tap_pipe->q_mtx);
-          tap_pipe->q_head = (tap_pipe->q_head + (uint32_t)done_cnt) % BATCH_MAX;
-          tap_pipe->q_cnt -= (uint32_t)done_cnt;
-          pthread_cond_signal (&tap_pipe->q_nf);
-          pthread_mutex_unlock (&tap_pipe->q_mtx);
-        }
-      if (want_w)
+      pthread_rwlock_unlock (&tap_pipe->snap_lk);
+      if (udp_w_want (tap_pipe->udp))
         tap_note_tx (tap_pipe->note_fd);
-      if (!tap_ok || !flush_ok || done_cnt < take_cnt)
-        {
-          pthread_mutex_lock (&tap_pipe->q_mtx);
-          while (!atomic_load_explicit (&tap_pipe->stop_req,
-                                        memory_order_acquire)
-                 && (tap_pipe->q_cnt == 0 || udp_w_want (tap_pipe->udp)))
-            pthread_cond_wait (&tap_pipe->q_ne, &tap_pipe->q_mtx);
-          pthread_mutex_unlock (&tap_pipe->q_mtx);
-        }
     }
   return NULL;
 }
@@ -712,8 +516,15 @@ psk_dec_ok (bool used_psk, bool is_loopback, uint8_t pkt_type)
 
 static void
 udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[],
-             int pkt_cnt)
+             int pkt_cnt, uint64_t now)
 {
+  CryKey rx_key;
+  memset (&rx_key, 0, sizeof (rx_key));
+  int grp_rc[BATCH_MAX];
+  bool grp_done[BATCH_MAX] = { false };
+  PktHdr grp_hdr[BATCH_MAX];
+  uint8_t *grp_pt[BATCH_MAX];
+  size_t grp_pt_len[BATCH_MAX];
   for (int i = 0; i < pkt_cnt; i++)
     {
       uint8_t *raw = pkt_arr[i].data;
@@ -785,8 +596,46 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
             res_arr[i].drop_why = DROP_WHY_IBS;
           continue;
         }
+      if (rx_key.is_val && !grp_done[i] && i + 3 < pkt_cnt)
+        {
+          bool grp_ok = true;
+          for (int j = i; j < i + 4 && grp_ok; j++)
+            {
+              uint8_t *graw = pkt_arr[j].data;
+              size_t graw_len = pkt_arr[j].data_len;
+              uint8_t gtype = 0;
+              if (cry_ctx->auth_ibs && graw_len >= PKT_CH_SZ)
+                gtype = (uint8_t)(graw[0] & PKT_TF_TYPE_MASK);
+              bool gsid_live = cry_ctx->auth_ibs
+                               && (gtype == PT_IBS_PING
+                                   || gtype == PT_IBS_PONG
+                                   || gtype == PT_IBS_CKIE)
+                               && graw_len >= CRY_NONCE_SID_SZ
+                               && cry_rx_sid_known (cry_ctx, graw);
+              grp_ok = graw_len >= PKT_HDR_SZ
+                       && !is_ip_loopback (pkt_arr[j].src_ip)
+                       && rx_rp_chk (graw, now)
+                       && !(cry_ctx->auth_ibs && !gsid_live
+                            && (gtype == PT_IBS_PING
+                                || gtype == PT_IBS_PONG
+                                || gtype == PT_IBS_CKIE));
+            }
+          if (grp_ok)
+            {
+              uint8_t *graw[4];
+              size_t graw_len[4];
+              for (int j = 0; j < 4; j++)
+                {
+                  graw[j] = pkt_arr[i + j].data;
+                  graw_len[j] = pkt_arr[i + j].data_len;
+                  grp_done[i + j] = true;
+                }
+              pkt_dec_key4 (&rx_key, graw, graw_len, grp_hdr + i,
+                            grp_pt + i, grp_pt_len + i, grp_rc + i);
+            }
+        }
       bool rp_fail = raw_len >= PKT_HDR_SZ && !is_loopback
-                     && !rx_rp_chk (raw);
+                     && !rx_rp_chk (raw, now);
       if (raw_len < PKT_HDR_SZ || rp_fail)
         {
           res_arr[i].dec_res = -1;
@@ -804,13 +653,35 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
       res_arr[i].used_psk = false;
       memset (res_arr[i].peer_mac, 0, 6);
       res_arr[i].has_peer_mac = false;
-      res_arr[i].dec_res
-          = pkt_dec_from (cry_ctx, has_src_mac ? src_mac : NULL,
-                          pkt_arr[i].data, pkt_arr[i].data_len, NULL, 0,
+      if (grp_done[i] && grp_rc[i] == 0)
+        {
+          res_arr[i].dec_res = 0;
+          res_arr[i].hdr = grp_hdr[i];
+          res_arr[i].pt = grp_pt[i];
+          res_arr[i].pt_len = grp_pt_len[i];
+          memcpy (res_arr[i].peer_mac, rx_key.mac, 6);
+        }
+      else if (rx_key.is_val
+          && pkt_dec_key (&rx_key, pkt_arr[i].data, pkt_arr[i].data_len,
                           &res_arr[i].hdr, &res_arr[i].pt,
-                          &res_arr[i].pt_len,
-                          &res_arr[i].used_psk, res_arr[i].peer_mac,
-                          &res_arr[i].aead_fail);
+                          &res_arr[i].pt_len)
+                 == 0)
+        {
+          res_arr[i].dec_res = 0;
+          memcpy (res_arr[i].peer_mac, rx_key.mac, 6);
+        }
+      else
+        {
+          res_arr[i].dec_res
+              = pkt_dec_from (cry_ctx, has_src_mac ? src_mac : NULL,
+                              pkt_arr[i].data, pkt_arr[i].data_len, NULL, 0,
+                              &res_arr[i].hdr, &res_arr[i].pt,
+                              &res_arr[i].pt_len, &res_arr[i].used_psk,
+                              res_arr[i].peer_mac, &res_arr[i].aead_fail);
+          if (res_arr[i].dec_res == 0 && !res_arr[i].used_psk)
+            (void)cry_rx_key_get (cry_ctx, res_arr[i].peer_mac,
+                                  pkt_arr[i].data, &rx_key);
+        }
       if (res_arr[i].dec_res != 0)
         {
           res_arr[i].drop_why = DROP_WHY_AEAD;
@@ -826,7 +697,7 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
       bool bypass_replay
           = is_loopback && res_arr[i].hdr.pkt_type == PT_STAT_REQ;
       bool rp_kn = false;
-      if (!bypass_replay && !rx_rp_cmt (raw, &rp_kn))
+      if (!bypass_replay && !rx_rp_cmt (raw, &rp_kn, now))
         {
           res_arr[i].dec_res = -1;
           res_arr[i].drop_why = DROP_WHY_RP;
@@ -834,6 +705,7 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
           continue;
         }
     }
+  cry_key_clr (&rx_key);
 }
 
 static bool
@@ -2150,13 +2022,14 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
           rc = 1;
           break;
         }
+      uint64_t loop_now = sys_ts ();
       for (int i = 0; i < nev; i++)
         {
           uint64_t tok = ev_arr[i].data.u64;
           if (tok == ID_TAP)
             {
               tp_batch_begin ();
-              on_tap (tap_fd, &udp, &cry_ctx, &rt, &cfg, sid, sys_ts ());
+              on_tap (tap_fd, &udp, &cry_ctx, &rt, &cfg, sid, loop_now);
               tp_batch_end ();
               udp_ep_upd (epfd, udp.fd, udp_w_want (&udp), &u_w_watch);
             }
@@ -2249,9 +2122,9 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
                 }
             }
         }
-      adv_tick (&udp, &cry_ctx, &rt, &cfg, &adv, sys_ts (),
+      adv_tick (&udp, &cry_ctx, &rt, &cfg, &adv, loop_now,
                 cry_ctx.auth_ibs ? adm_glob () : NULL);
-      prb_kick_drn (&udp, &cry_ctx, &rt, &cfg, sid, sys_ts ());
+      prb_kick_drn (&udp, &cry_ctx, &rt, &cfg, sid, loop_now);
       udp_ep_upd (epfd, udp.fd, udp_w_want (&udp), &u_w_watch);
     }
 
@@ -2354,6 +2227,7 @@ typedef struct
   bool ok;
   TapTso tso;
   Cry *cry_ctx;
+  CryKey key;
   TapTxPath tx_path;
   uint64_t cnt_base;
   uint16_t max_vnet;
@@ -2463,9 +2337,10 @@ tap_frame_bufs_get (void))[TAP_F_MAX + TAP_HR + TAP_TR]
   return g_tap_frame_bufs;
 }
 
-static bool tap_data_fast_bld_cnt (Cry *cry_ctx, const TapTxPath *tx_path,
-                                   uint64_t cnt, uint8_t *vnet_frame,
-                                   size_t vnet_len, UdpMsg *msg);
+static bool tap_data_fast_bld_cnt (const CryKey *key,
+                                   const TapTxPath *tx_path, uint64_t cnt,
+                                   uint8_t *vnet_frame, size_t vnet_len,
+                                   UdpMsg *msg);
 
 static void tap_rel_pulse (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                            uint64_t now, uint64_t sid,
@@ -2481,10 +2356,11 @@ static bool tap_data_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                          const TapTxPath *tx_path, bool pulse_apply,
                          bool tx_ack_apply, bool mss_apply);
 
-static bool tap_data_fast (Udp *udp, Cry *cry_ctx, const TapTxPath *tx_path,
-                           uint64_t now, uint8_t *vnet_frame, size_t vnet_len,
+static bool tap_data_fast (Udp *udp, Cry *cry_ctx, const CryKey *key,
+                           const TapTxPath *tx_path, uint64_t now,
+                           uint8_t *vnet_frame, size_t vnet_len,
                            UdpMsg batch_arr[BATCH_MAX], int *bc);
-static bool tap_data_fast_cnt (Udp *udp, Cry *cry_ctx,
+static bool tap_data_fast_cnt (Udp *udp, const CryKey *key,
                                const TapTxPath *tx_path, uint64_t now,
                                uint64_t cnt, uint8_t *vnet_frame,
                                size_t vnet_len, UdpMsg batch_arr[BATCH_MAX],
@@ -2883,6 +2759,88 @@ tap_uso_seg (TapUso *uso, uint8_t *dst_vnet, size_t *dst_len)
 }
 
 static bool
+tap_tso_seg_zc (TapTso *tso, uint8_t *dst_vnet, size_t *head_len,
+                uint8_t **pl, size_t *pl_len)
+{
+  if (!tso || !dst_vnet || !head_len || !pl || !pl_len)
+    return false;
+  if (tso->pl_pos >= tso->pl_len)
+    return false;
+  size_t chunk_len = tso->pl_len - tso->pl_pos;
+  if (chunk_len > tso->seg_pl)
+    chunk_len = tso->seg_pl;
+  bool is_last = (tso->pl_pos + chunk_len) >= tso->pl_len;
+  memset (dst_vnet, 0, VNET_HL);
+  uint8_t *frm = dst_vnet + VNET_HL;
+  memcpy (frm, tso->frm, tso->pl_off);
+  uint8_t *ip = frm + tso->mac_hl;
+  uint8_t *tcp = frm + tso->tcp_off;
+  tap_u32_wr (tcp + 4, tso->seq0 + (uint32_t)tso->pl_pos);
+  uint8_t flags = tso->tcp_flags;
+  if (!is_last)
+    flags &= (uint8_t)~(0x01U | 0x08U | 0x04U);
+  if (tso->pl_pos > 0)
+    flags &= (uint8_t)~0x80U;
+  tcp[13] = flags;
+  size_t tcp_len = tso->tcp_hl + chunk_len;
+  if (tso->is_v6)
+    {
+      tap_u16_wr (ip + 4, (uint16_t)tcp_len);
+      tap_u16_wr (tcp + 16, tap_l4_part_v6 (ip, 6U, tcp_len));
+    }
+  else
+    {
+      tap_u16_wr (ip + 2, (uint16_t)(tso->ip_hl + tcp_len));
+      ip[10] = 0;
+      ip[11] = 0;
+      tap_u16_wr (ip + 10, tap_ip4_sum (ip, tso->ip_hl));
+      tap_u16_wr (tcp + 16, tap_l4_part_v4 (ip, 6U, tcp_len));
+    }
+  tap_seg_vnet_csum (dst_vnet, tso->tcp_off, 16);
+  *head_len = VNET_HL + tso->pl_off;
+  *pl = (uint8_t *)tso->frm + tso->pl_off + tso->pl_pos;
+  *pl_len = chunk_len;
+  tso->pl_pos += chunk_len;
+  return true;
+}
+
+static bool
+tap_uso_seg_zc (TapUso *uso, uint8_t *dst_vnet, size_t *head_len,
+                uint8_t **pl, size_t *pl_len)
+{
+  if (!uso || !dst_vnet || !head_len || !pl || !pl_len)
+    return false;
+  if (uso->pl_pos >= uso->pl_len)
+    return false;
+  size_t chunk_len = uso->pl_len - uso->pl_pos;
+  if (chunk_len > uso->seg_pl)
+    chunk_len = uso->seg_pl;
+  memset (dst_vnet, 0, VNET_HL);
+  uint8_t *frm = dst_vnet + VNET_HL;
+  memcpy (frm, uso->frm, uso->pl_off);
+  uint8_t *ip = frm + uso->mac_hl;
+  uint8_t *udp = frm + uso->udp_off;
+  uint16_t udp_len = (uint16_t)(8U + chunk_len);
+  tap_u16_wr (udp + 4, udp_len);
+  if (uso->is_v6)
+    tap_u16_wr (ip + 4, udp_len);
+  else
+    {
+      tap_u16_wr (ip + 2, (uint16_t)(uso->ip_hl + udp_len));
+      ip[10] = 0;
+      ip[11] = 0;
+      tap_u16_wr (ip + 10, tap_ip4_sum (ip, uso->ip_hl));
+    }
+  tap_u16_wr (udp + 6, tap_sum_part (uso->sum_base + (uint32_t)udp_len));
+  tap_seg_vnet_csum (dst_vnet, uso->udp_off, 6);
+  *head_len = VNET_HL + uso->pl_off;
+  *pl = (uint8_t *)uso->frm + uso->pl_off + uso->pl_pos;
+  *pl_len = chunk_len;
+  uso->pl_pos += chunk_len;
+  return true;
+}
+
+static bool
 tap_vnet_gso_type (const uint8_t *vnet_frame, size_t vnet_len,
                    uint8_t *out_gso_t)
 {
@@ -2949,7 +2907,7 @@ tap_gso_write_segments (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
 
 static void
 tap_deliver_vnet (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
-                  bool direct)
+                  bool direct, bool zc)
 {
   uint8_t gso_t = 0;
   if (!tap_vnet_gso_type (vnet_frame, vnet_len, &gso_t))
@@ -2962,7 +2920,7 @@ tap_deliver_vnet (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
                                        memory_order_relaxed);
           return;
         }
-      gro_fed (tap_fd, vnet_frame, vnet_len);
+      gro_fed (tap_fd, vnet_frame, vnet_len, zc);
       return;
     }
 
@@ -3021,7 +2979,7 @@ tap_tso_par_job_run (TapTsoPar *par)
         continue;
       if (vnet_len > par->max_vnet)
         return;
-      if (!tap_data_fast_bld_cnt (par->cry_ctx, &par->tx_path,
+      if (!tap_data_fast_bld_cnt (&par->key, &par->tx_path,
                                   par->cnt_base + (uint64_t)seg_idx, vnet,
                                   vnet_len, &par->msg_arr[out_idx]))
         return;
@@ -3122,15 +3080,21 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     return 0;
 
   bool par_fast = max_vnet > 0 && tso->seg_pl <= max_vnet;
+  CryKey key;
+  (void)cry_tx_key_get (cry_ctx,
+                        MAC_IS_VAL (tx_path->tx_mac) ? tx_path->tx_mac : NULL,
+                        &key);
   pthread_mutex_lock (&g_tso_par.mtx);
   if (g_tso_par.is_busy || g_tso_par.result_held)
     {
       pthread_mutex_unlock (&g_tso_par.mtx);
+      cry_key_clr (&key);
       return 0;
     }
   uint64_t cnt_base = par_fast ? cry_cnt_take (cry_ctx, (uint64_t)seg_cnt) : 0;
   g_tso_par.tso = *tso;
   g_tso_par.cry_ctx = cry_ctx;
+  g_tso_par.key = key;
   g_tso_par.tx_path = *tx_path;
   g_tso_par.cnt_base = cnt_base;
   g_tso_par.max_vnet = max_vnet;
@@ -3152,7 +3116,7 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     {
       if (par_fast)
         {
-          if (!tap_data_fast_cnt (udp, cry_ctx, tx_path, now,
+          if (!tap_data_fast_cnt (udp, &key, tx_path, now,
                                   cnt_base + (uint64_t)head_cnt,
                                   local_bufs[head_cnt] + TAP_HR, tso_len,
                                   batch_arr, bc))
@@ -3163,7 +3127,7 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
         }
       else if (max_vnet > 0 && tso_len <= max_vnet)
         {
-          if (!tap_data_fast (udp, cry_ctx, tx_path, now,
+          if (!tap_data_fast (udp, cry_ctx, &key, tx_path, now,
                               local_bufs[head_cnt] + TAP_HR, tso_len,
                               batch_arr, bc))
             {
@@ -3190,7 +3154,7 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
   if (!worker_ok || !head_ok || head_cnt != mid)
     {
       pthread_mutex_unlock (&g_tso_par.mtx);
-      return -1;
+      { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return -1; }
     }
   g_tso_par.result_held = true;
   pthread_mutex_unlock (&g_tso_par.mtx);
@@ -3199,29 +3163,29 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       if (g_tso_par.msg_cnt != tail_cnt)
         {
           tap_tso_par_result_release ();
-          return -1;
+          { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return -1; }
         }
       for (int i = 0; i < tail_cnt; i++)
         {
           if (!tap_msg_add (udp, &g_tso_par.msg_arr[i], now, batch_arr, bc))
             {
               tap_tso_par_result_release ();
-              return -1;
+              { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return -1; }
             }
         }
       tap_tso_par_result_release ();
-      return 1;
+      { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return 1; }
     }
   for (int i = 0; i < tail_cnt; i++)
     {
       if (max_vnet > 0 && g_tso_par.len_arr[i] <= max_vnet)
         {
-          if (!tap_data_fast (udp, cry_ctx, tx_path, now,
+          if (!tap_data_fast (udp, cry_ctx, &key, tx_path, now,
                               g_tso_par.buf_arr[i] + TAP_HR,
                               g_tso_par.len_arr[i], batch_arr, bc))
             {
               tap_tso_par_result_release ();
-              return -1;
+              { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return -1; }
             }
         }
       else if (!tap_data_tx (udp, cry_ctx, rt, cfg, sid, now,
@@ -3231,11 +3195,11 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                              false))
         {
           tap_tso_par_result_release ();
-          return -1;
+          { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return -1; }
         }
     }
   tap_tso_par_result_release ();
-  return 1;
+  { cry_key_clr (&key); cry_key_clr (&g_tso_par.key); return 1; }
 }
 
 
@@ -3271,48 +3235,48 @@ tap_msg_add (Udp *udp, const UdpMsg *msg, uint64_t now,
 }
 
 static bool
-tap_data_fast_bld_cnt (Cry *cry_ctx, const TapTxPath *tx_path, uint64_t cnt,
-                       uint8_t *vnet_frame, size_t vnet_len, UdpMsg *msg)
+tap_data_fast_bld_cnt (const CryKey *key, const TapTxPath *tx_path,
+                       uint64_t cnt, uint8_t *vnet_frame, size_t vnet_len,
+                       UdpMsg *msg)
 {
-  if (!cry_ctx || !tx_path || !tx_path->is_val || tx_path->type == RT_NONE
-      || tx_path->use_tcp || !vnet_frame || !msg)
+  if (!key || !key->is_val || !tx_path || !tx_path->is_val
+      || tx_path->type == RT_NONE || tx_path->use_tcp || !vnet_frame
+      || !msg)
     return false;
   size_t out_len = 0;
-  uint8_t *out_ptr = data_bld_zc_cnt (cry_ctx, vnet_frame, vnet_len,
-                                      tx_path->rel_f, ADV_PATH_MAX, cnt,
-                                      MAC_IS_VAL (tx_path->tx_mac)
-                                          ? tx_path->tx_mac
-                                          : NULL,
-                                      &out_len);
+  uint8_t *out_ptr = data_bld_zc_cnt_key (key, vnet_frame, vnet_len,
+                                          tx_path->rel_f, ADV_PATH_MAX, cnt,
+                                          &out_len);
   if (!out_ptr || out_len == 0)
     return false;
   memcpy (msg->dst_ip, tx_path->tx_ip, 16);
   msg->dst_port = tx_path->tx_port;
   msg->data = out_ptr;
   msg->data_len = out_len;
+  msg->data2 = NULL;
+  msg->data2_len = 0;
   return true;
 }
 
 static bool
-tap_data_fast_cnt (Udp *udp, Cry *cry_ctx, const TapTxPath *tx_path, uint64_t now,
-                   uint64_t cnt, uint8_t *vnet_frame, size_t vnet_len,
-                   UdpMsg batch_arr[BATCH_MAX], int *bc)
+tap_data_fast_cnt (Udp *udp, const CryKey *key, const TapTxPath *tx_path,
+                   uint64_t now, uint64_t cnt, uint8_t *vnet_frame,
+                   size_t vnet_len, UdpMsg batch_arr[BATCH_MAX], int *bc)
 {
   if (!udp || !batch_arr || !bc)
     return false;
   UdpMsg msg;
-  if (!tap_data_fast_bld_cnt (cry_ctx, tx_path, cnt, vnet_frame, vnet_len,
-                              &msg))
+  if (!tap_data_fast_bld_cnt (key, tx_path, cnt, vnet_frame, vnet_len, &msg))
     return false;
   return tap_msg_add (udp, &msg, now, batch_arr, bc);
 }
 
 static bool
-tap_data_fast (Udp *udp, Cry *cry_ctx, const TapTxPath *tx_path, uint64_t now,
-               uint8_t *vnet_frame, size_t vnet_len,
-               UdpMsg batch_arr[BATCH_MAX], int *bc)
+tap_data_fast (Udp *udp, Cry *cry_ctx, const CryKey *key,
+               const TapTxPath *tx_path, uint64_t now, uint8_t *vnet_frame,
+               size_t vnet_len, UdpMsg batch_arr[BATCH_MAX], int *bc)
 {
-  return tap_data_fast_cnt (udp, cry_ctx, tx_path, now, cry_cnt_take (cry_ctx, 1),
+  return tap_data_fast_cnt (udp, key, tx_path, now, cry_cnt_take (cry_ctx, 1),
                             vnet_frame, vnet_len, batch_arr, bc);
 }
 
@@ -3680,6 +3644,11 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       return true;
     }
 
+  CryKey key;
+  (void)cry_tx_key_get (cry_ctx,
+                        MAC_IS_VAL (tx_path_lcl.tx_mac) ? tx_path_lcl.tx_mac
+                                                        : NULL,
+                        &key);
   const uint8_t *tx_ip = tx_path_lcl.tx_ip;
   uint16_t tx_port = tx_path_lcl.tx_port;
   uint8_t rel_f = tx_path_lcl.rel_f;
@@ -3697,7 +3666,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       && frame_l4_proto_get (frame_pkt, frame_len, l3_off, eth_type)
              == IPPROTO_UDP
       && tp_w_want ())
-    return true;
+    { cry_key_clr (&key); return true; }
   if (!tx_path_lcl.use_tcp && mss_apply
       && (eth_type == 0x0800U || eth_type == 0x86DDU)
       && frame_len > l3_off)
@@ -3722,7 +3691,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                               + ((rel_f != 0) ? 6U : 0U)));
           l_cr_ts = now;
         }
-      return true;
+      { cry_key_clr (&key); return true; }
     }
   bool is_tiny = false;
   if ((eth_type == 0x0800U || eth_type == 0x86DDU) && frame_len > l3_off)
@@ -3734,12 +3703,11 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     {
       size_t out_len;
       uint8_t *out_ptr
-          = data_bld_zc (cry_ctx, vnet_frame, vnet_len, rel_f, ADV_PATH_MAX,
-                         MAC_IS_VAL (tx_path_lcl.tx_mac) ? tx_path_lcl.tx_mac
-                                                         : NULL,
-                         &out_len);
+          = data_bld_zc_cnt_key (&key, vnet_frame, vnet_len, rel_f,
+                                 ADV_PATH_MAX, cry_cnt_take (cry_ctx, 1),
+                                 &out_len);
       if (!out_ptr || out_len == 0)
-        return true;
+        { cry_key_clr (&key); return true; }
       if (tx_path_lcl.use_tcp)
         {
           if (tp_send_flow (udp, rt, cfg, tx_ip, tx_port, out_ptr, out_len,
@@ -3750,7 +3718,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
             }
           else
             {
-              return false;
+              { cry_key_clr (&key); return false; }
             }
         }
       else
@@ -3758,11 +3726,13 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
           if (*bc >= BATCH_MAX
               && !tap_batch_fls (udp, batch_arr, bc,
                                  "udp: batch send failed before enqueue data"))
-            return false;
+            { cry_key_clr (&key); return false; }
           memcpy (batch_arr[*bc].dst_ip, tx_ip, 16);
           batch_arr[*bc].dst_port = tx_port;
           batch_arr[*bc].data = out_ptr;
           batch_arr[*bc].data_len = out_len;
+          batch_arr[*bc].data2 = NULL;
+          batch_arr[*bc].data2_len = 0;
           (*bc)++;
           if (tx_ack_apply)
             rt_tx_ack (rt, tx_ip, tx_port, now);
@@ -3772,7 +3742,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     {
       size_t frag_vnet_max = frag_vnet_len_max (chunk_max);
       if (frag_vnet_max == 0 || vnet_len > frag_vnet_max)
-        return false;
+        { cry_key_clr (&key); return false; }
       uint32_t msg_id = g_frag_mid++;
       if (g_frag_mid == 0)
         g_frag_mid = 1;
@@ -3782,29 +3752,28 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
           if (!tx_path_lcl.use_tcp && *bc + 1 > BATCH_MAX
               && !tap_batch_fls (udp, batch_arr, bc,
                                  "udp: batch send failed during frag flush"))
-            return false;
+            { cry_key_clr (&key); return false; }
           size_t chunk_len = vnet_len - off;
           if (chunk_len > chunk_max)
             chunk_len = chunk_max;
           if ((off + chunk_len) < vnet_len)
             chunk_len &= ~(size_t)(FRAG_OFF_UNIT - 1U);
           if (chunk_len == 0)
-            return false;
+            { cry_key_clr (&key); return false; }
           uint8_t *chunk_dst1
               = frag_bufs[tx_path_lcl.use_tcp ? 0 : *bc] + TAP_HR + PKT_HDR_SZ
                                 + sizeof (FragHdr) + ((rel_f != 0) ? 6U : 0U);
           memcpy (chunk_dst1, vnet_frame + off, chunk_len);
           size_t out_len = 0;
           bool mf = (off + chunk_len) < vnet_len;
-          uint8_t *out_ptr = frag_bld_zc (cry_ctx, chunk_dst1, chunk_len, msg_id,
-                                          off, mf, rel_f,
-                                          (rel_f != 0) ? rel_dst_mac : NULL, ADV_PATH_MAX,
-                                          MAC_IS_VAL (tx_path_lcl.tx_mac)
-                                              ? tx_path_lcl.tx_mac
-                                              : NULL,
-                                          &out_len);
+          uint8_t *out_ptr = frag_bld_zc_key (cry_ctx, &key, chunk_dst1,
+                                              chunk_len, msg_id, off, mf,
+                                              rel_f,
+                                              (rel_f != 0) ? rel_dst_mac
+                                                           : NULL,
+                                              ADV_PATH_MAX, &out_len);
           if (!out_ptr || out_len == 0)
-            return false;
+            { cry_key_clr (&key); return false; }
           if (tx_path_lcl.use_tcp)
             {
               if (tp_send_flow (udp, rt, cfg, tx_ip, tx_port, out_ptr,
@@ -3815,7 +3784,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                 }
               else
                 {
-                  return false;
+                  { cry_key_clr (&key); return false; }
                 }
             }
           else
@@ -3824,6 +3793,8 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
               batch_arr[*bc].dst_port = tx_port;
               batch_arr[*bc].data = out_ptr;
               batch_arr[*bc].data_len = out_len;
+              batch_arr[*bc].data2 = NULL;
+              batch_arr[*bc].data2_len = 0;
               (*bc)++;
               if (tx_ack_apply)
                 rt_tx_ack (rt, tx_ip, tx_port, now);
@@ -3836,8 +3807,8 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
   if (*bc >= BATCH_MAX - 2
       && !tap_batch_fls (udp, batch_arr, bc,
                          "udp: batch send failed during near-full flush"))
-    return false;
-  return true;
+    { cry_key_clr (&key); return false; }
+  { cry_key_clr (&key); return true; }
 }
 
 static bool
@@ -3860,18 +3831,21 @@ tap_pkt_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
 }
 
 
-typedef bool (*TapSegFn) (void *st, uint8_t *dst_vnet, size_t *dst_len);
+typedef bool (*TapSegFn) (void *st, uint8_t *dst_vnet, size_t *head_len,
+                          uint8_t **pl, size_t *pl_len);
 
 static bool
-tso_seg_adp (void *st, uint8_t *dst_vnet, size_t *dst_len)
+tso_seg_adp (void *st, uint8_t *dst_vnet, size_t *head_len, uint8_t **pl,
+             size_t *pl_len)
 {
-  return tap_tso_seg ((TapTso *)st, dst_vnet, dst_len);
+  return tap_tso_seg_zc ((TapTso *)st, dst_vnet, head_len, pl, pl_len);
 }
 
 static bool
-uso_seg_adp (void *st, uint8_t *dst_vnet, size_t *dst_len)
+uso_seg_adp (void *st, uint8_t *dst_vnet, size_t *head_len, uint8_t **pl,
+             size_t *pl_len)
 {
-  return tap_uso_seg ((TapUso *)st, dst_vnet, dst_len);
+  return tap_uso_seg_zc ((TapUso *)st, dst_vnet, head_len, pl, pl_len);
 }
 
 static bool
@@ -3889,41 +3863,158 @@ tap_gso_tx_tail (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
 }
 
 static bool
+tap_gso_grp_fls (Udp *udp, Cry *cry_ctx, const CryKey *key,
+                 const TapTxPath *tx_path, uint64_t now, uint8_t *grp_head[4],
+                 size_t grp_hlen[4], uint8_t *grp_pl[4], size_t grp_plen[4],
+                 int grp_cnt, UdpMsg batch_arr[BATCH_MAX], int *bc)
+{
+  if (grp_cnt == 4)
+    {
+      uint64_t cnt[4];
+      uint8_t *out_ptr[4];
+      size_t out_len[4];
+      uint64_t base = cry_cnt_take (cry_ctx, 4);
+      for (int j = 0; j < 4; j++)
+        cnt[j] = base + (uint64_t)j;
+      if (!data_bld_seg_key4 (key, grp_head, grp_hlen, grp_pl, grp_plen,
+                              tx_path->rel_f, ADV_PATH_MAX, cnt, out_ptr,
+                              out_len))
+        return false;
+      for (int j = 0; j < 4; j++)
+        {
+          UdpMsg msg;
+          memcpy (msg.dst_ip, tx_path->tx_ip, 16);
+          msg.dst_port = tx_path->tx_port;
+          msg.data = out_ptr[j];
+          msg.data_len = out_len[j];
+          msg.data2 = grp_pl[j];
+          msg.data2_len = grp_plen[j];
+          if (!tap_msg_add (udp, &msg, now, batch_arr, bc))
+            return false;
+        }
+      return true;
+    }
+  for (int j = 0; j < grp_cnt; j++)
+    {
+      uint8_t *out_ptr = NULL;
+      size_t out_len = 0;
+      if (!data_bld_seg_key (key, grp_head[j], grp_hlen[j], grp_pl[j],
+                             grp_plen[j], tx_path->rel_f, ADV_PATH_MAX,
+                             cry_cnt_take (cry_ctx, 1), &out_ptr, &out_len))
+        return false;
+      UdpMsg msg;
+      memcpy (msg.dst_ip, tx_path->tx_ip, 16);
+      msg.dst_port = tx_path->tx_port;
+      msg.data = out_ptr;
+      msg.data_len = out_len;
+      msg.data2 = grp_pl[j];
+      msg.data2_len = grp_plen[j];
+      if (!tap_msg_add (udp, &msg, now, batch_arr, bc))
+        return false;
+    }
+  return true;
+}
+
+static bool
 tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                  uint64_t now, TapRun *tap_run, TapSegFn seg_fn, void *seg_st,
                  const TapTxPath *tx_path, bool has_tx_path,
                  const char *fls_msg)
 {
   uint16_t max_vnet = has_tx_path ? tx_path->vnet_cap : 0;
+  CryKey key;
+  memset (&key, 0, sizeof (key));
+  if (has_tx_path && !tx_path->use_tcp)
+    (void)cry_tx_key_get (cry_ctx,
+                          MAC_IS_VAL (tx_path->tx_mac) ? tx_path->tx_mac
+                                                       : NULL,
+                          &key);
   int seg_i = 0;
-  size_t seg_len = 0;
-  while (seg_fn (seg_st, tap_run->uso_bufs[seg_i] + TAP_HR, &seg_len))
+  size_t head_len = 0;
+  uint8_t *pl = NULL;
+  size_t pl_len = 0;
+  uint8_t *grp_head[4];
+  size_t grp_hlen[4];
+  uint8_t *grp_pl[4];
+  size_t grp_plen[4];
+  int grp_cnt = 0;
+  while (seg_fn (seg_st, tap_run->uso_bufs[seg_i] + TAP_HR, &head_len, &pl,
+                 &pl_len))
     {
+      size_t seg_len = head_len + pl_len;
       if (has_tx_path && !tx_path->use_tcp && max_vnet > 0
-          && seg_len <= max_vnet)
+          && seg_len <= max_vnet && key.is_val)
         {
-          if (!tap_data_fast (udp, cry_ctx, tx_path, now,
-                              tap_run->uso_bufs[seg_i] + TAP_HR, seg_len,
-                              tap_run->batch_arr, &tap_run->bc))
-            return false;
+          grp_head[grp_cnt] = tap_run->uso_bufs[seg_i] + TAP_HR;
+          grp_hlen[grp_cnt] = head_len;
+          grp_pl[grp_cnt] = pl;
+          grp_plen[grp_cnt] = pl_len;
+          grp_cnt++;
+          if (grp_cnt == 4
+              && !tap_gso_grp_fls (udp, cry_ctx, &key, tx_path, now, grp_head,
+                                   grp_hlen, grp_pl, grp_plen, grp_cnt,
+                                   tap_run->batch_arr, &tap_run->bc))
+            {
+              cry_key_clr (&key);
+              return false;
+            }
+          if (grp_cnt == 4)
+            grp_cnt = 0;
         }
-      else if (!tap_data_tx (udp, cry_ctx, rt, cfg, sid, now,
-                             tap_run->uso_bufs[seg_i] + TAP_HR, seg_len,
-                             tap_run->frag_bufs, tap_run->batch_arr,
-                             &tap_run->bc, tap_run->fast_path,
-                             &tap_run->l_nh_ts,
-                             has_tx_path ? tx_path : NULL, false, false,
-                             false))
-        return false;
+      else
+        {
+          if (grp_cnt > 0
+              && !tap_gso_grp_fls (udp, cry_ctx, &key, tx_path, now, grp_head,
+                                   grp_hlen, grp_pl, grp_plen, grp_cnt,
+                                   tap_run->batch_arr, &tap_run->bc))
+            {
+              cry_key_clr (&key);
+              return false;
+            }
+          grp_cnt = 0;
+          memcpy (tap_run->uso_bufs[seg_i] + TAP_HR + head_len, pl, pl_len);
+          if (!tap_data_tx (udp, cry_ctx, rt, cfg, sid, now,
+                            tap_run->uso_bufs[seg_i] + TAP_HR, seg_len,
+                            tap_run->frag_bufs, tap_run->batch_arr,
+                            &tap_run->bc, tap_run->fast_path,
+                            &tap_run->l_nh_ts,
+                            has_tx_path ? tx_path : NULL, false, false,
+                            false))
+            {
+              cry_key_clr (&key);
+              return false;
+            }
+        }
       seg_i++;
       if (seg_i >= 16)
         {
+          if (grp_cnt > 0
+              && !tap_gso_grp_fls (udp, cry_ctx, &key, tx_path, now, grp_head,
+                                   grp_hlen, grp_pl, grp_plen, grp_cnt,
+                                   tap_run->batch_arr, &tap_run->bc))
+            {
+              cry_key_clr (&key);
+              return false;
+            }
+          grp_cnt = 0;
           if (!tap_batch_fls (udp, tap_run->batch_arr, &tap_run->bc,
                               fls_msg))
-            return false;
+            {
+              cry_key_clr (&key);
+              return false;
+            }
           seg_i = 0;
         }
     }
+  if (grp_cnt > 0
+      && !tap_gso_grp_fls (udp, cry_ctx, &key, tx_path, now, grp_head,
+                           grp_hlen, grp_pl, grp_plen, grp_cnt,
+                           tap_run->batch_arr, &tap_run->bc))
+    {
+      cry_key_clr (&key);
+      return false;
+    }
+  cry_key_clr (&key);
   if (has_tx_path)
     return tap_gso_tx_tail (udp, cry_ctx, rt, cfg, sid, now, tap_run,
                             tx_path, fls_msg);
@@ -3932,7 +4023,6 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     return false;
   return true;
 }
-
 bool
 tap_frame_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
               uint64_t sid, uint64_t now, uint8_t *vnet_frame,
@@ -4197,7 +4287,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
                        && cfg->p2p)
                 rt_ep_upd (rt, src_mac, src_ip, src_port, src_tp_mask, ts);
             }
-          tap_deliver_vnet (tap_fd, pt, pt_len, ctx->direct);
+          tap_deliver_vnet (tap_fd, pt, pt_len, ctx->direct, ctx->zc_ok);
           return;
         }
       if (hdr->hop_c <= 1)
@@ -4216,7 +4306,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
         }
       if (memcmp (dest_mac, cfg->mac, 6) == 0)
         {
-          tap_deliver_vnet (tap_fd, pt, pt_len, ctx->direct);
+          tap_deliver_vnet (tap_fd, pt, pt_len, ctx->direct, ctx->zc_ok);
         }
       else if (has_src)
         {
@@ -4312,7 +4402,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
                   rt_ep_upd (rt, src_mac, src_ip, src_port, src_tp_mask, ts);
               }
           }
-        tap_deliver_vnet (tap_fd, full_l3, full_len, ctx->direct);
+        tap_deliver_vnet (tap_fd, full_l3, full_len, ctx->direct, false);
         break;
       }
     case PT_MTU_PRB:
@@ -4544,7 +4634,7 @@ on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src, void *arg)
   bool has_src = rx_src_ep_get (src, NULL, 0, src_ip, &src_port);
 
   bool is_loopback = is_ip_loopback (src_ip);
-  bool rp_fail = len >= PKT_HDR_SZ && !is_loopback && !rx_rp_chk (frame);
+  bool rp_fail = len >= PKT_HDR_SZ && !is_loopback && !rx_rp_chk (frame, ts);
   if (len < PKT_HDR_SZ || rp_fail)
     {
       if (rp_fail && ctx->rt)
@@ -4581,7 +4671,7 @@ on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src, void *arg)
     }
   bool bypass_replay = is_loopback && hdr.pkt_type == PT_STAT_REQ;
   bool rp_kn = false;
-  if (!bypass_replay && !rx_rp_cmt (frame, &rp_kn))
+  if (!bypass_replay && !rx_rp_cmt (frame, &rp_kn, ts))
     {
       if (ctx->rt)
         {
@@ -4633,13 +4723,14 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                     .pool = pool,
                     .adv = adv,
                     .adm = adm_glob () };
-  int rc = udp_rx_pkt_arr (udp, pkt_arr, 64);
+  int rc = udp_rx_pkt_arr (udp, pkt_arr, BATCH_MAX);
   if (rc <= 0)
     return;
   ctx.direct = (rc == 1);
+  ctx.zc_ok = true;
   adm_seed_once (cry_ctx, rt, cfg, pool);
-  udp_dec_run (cry_ctx, rt, pkt_arr, dec_arr, rc);
   uint64_t ts = sys_ts ();
+  udp_dec_run (cry_ctx, rt, pkt_arr, dec_arr, rc, ts);
   frag_reap_tk (ts);
 
   uint8_t last_src_ip[16] = { 0 };

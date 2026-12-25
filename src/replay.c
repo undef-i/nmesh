@@ -372,12 +372,11 @@ rx_rp_find_slot (const uint8_t sid[RX_RP_SID_SZ], uint64_t now, bool *found,
 }
 
 bool
-rx_rp_chk (const uint8_t nonce[PKT_NONCE_SZ])
+rx_rp_chk (const uint8_t nonce[PKT_NONCE_SZ], uint64_t now)
 {
   uint8_t sid[RX_RP_SID_SZ];
   nonce_sid_rd (nonce, sid);
   uint64_t cnt = nonce_cnt_rd (nonce);
-  uint64_t now = sys_ts ();
   bool found = false;
   RxRp *slot = rx_rp_find_slot (sid, now, &found, false);
   if (!slot || !found)
@@ -391,12 +390,11 @@ rx_rp_chk (const uint8_t nonce[PKT_NONCE_SZ])
 }
 
 bool
-rx_rp_cmt (const uint8_t nonce[PKT_NONCE_SZ], bool *known)
+rx_rp_cmt (const uint8_t nonce[PKT_NONCE_SZ], bool *known, uint64_t now)
 {
   uint8_t sid[RX_RP_SID_SZ];
   nonce_sid_rd (nonce, sid);
   uint64_t cnt = nonce_cnt_rd (nonce);
-  uint64_t now = sys_ts ();
   bool found = false;
   RxRp *slot = NULL;
 

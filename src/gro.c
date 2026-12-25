@@ -29,7 +29,11 @@ gro_drop_get (void)
 typedef struct
 {
   uint8_t buf[GRO_MAX_SZ + 256];
+  uint8_t hdr[256];
+  struct iovec iov[GRO_SEG_MAX];
   size_t len;
+  uint32_t seg_cnt;
+  bool zc;
   uint8_t src_ip[16];
   uint8_t dst_ip[16];
   uint16_t sport;
@@ -113,7 +117,7 @@ ip4_hdr_sum (const uint8_t *ip4, size_t ip_hl)
 static void
 gro_sum_prep (GroEnt *gro)
 {
-  uint8_t *l3 = gro->buf + gro->mac_hl;
+  uint8_t *l3 = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
   uint8_t *l4 = l3 + gro->ip_hl;
   size_t l4_len = gro->len - gro->mac_hl - gro->ip_hl;
   if (gro->is_v6)
@@ -174,14 +178,33 @@ gro_ent_fls (int tap_fd, GroEnt *gro)
   vh.gso_size = gro->gso_sz;
   vh.csum_start = (uint16_t)(gro->mac_hl + gro->ip_hl);
 
-  struct iovec iov[2] = { { .iov_base = &vh, .iov_len = sizeof (vh) },
-                          { .iov_base = gro->buf, .iov_len = gro->len } };
-  if (writev (tap_fd, iov, 2) < 0)
+  struct iovec iov[2 + GRO_SEG_MAX];
+  iov[0].iov_base = &vh;
+  iov[0].iov_len = sizeof (vh);
+  int iov_cnt;
+  if (gro->zc)
+    {
+      size_t hdr_len = (size_t)gro->mac_hl + gro->ip_hl + gro->l4_hl;
+      iov[1].iov_base = gro->hdr;
+      iov[1].iov_len = hdr_len;
+      for (uint32_t i = 0; i < gro->seg_cnt; i++)
+        iov[2 + i] = gro->iov[i];
+      iov_cnt = 2 + (int)gro->seg_cnt;
+    }
+  else
+    {
+      iov[1].iov_base = gro->buf;
+      iov[1].iov_len = gro->len;
+      iov_cnt = 2;
+    }
+  if (writev (tap_fd, iov, iov_cnt) < 0)
     {
       atomic_fetch_add_explicit (&g_gro_drop_cnt, 1, memory_order_relaxed);
       fprintf (stderr, "gro: gso write failed errno=%d\n", errno);
     }
   gro->act = false;
+  gro->seg_cnt = 0;
+  gro->zc = false;
 }
 
 static void
@@ -214,7 +237,7 @@ gro_seg_room (const GroEnt *gro, size_t add_len)
 
 static bool
 gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
-             bool is_v6)
+             bool is_v6, bool zc)
 {
   size_t ip_hl = is_v6 ? 40U : (size_t)((frm[mac_hl] & 0x0fU) * 4U);
   if (ip_hl < (is_v6 ? 40U : 20U) || len < mac_hl + ip_hl + 20U)
@@ -233,7 +256,7 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
 
   if (gro->act)
     {
-      uint8_t *gro_ip = gro->buf + gro->mac_hl;
+      uint8_t *gro_ip = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
       uint8_t *gro_tcp = gro_ip + gro->ip_hl;
       if (gro->proto == GRO_PROTO_TCP && gro->is_v6 == is_v6
           && gro->sport == sp && gro->dport == dp
@@ -243,9 +266,17 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
           && memcmp (gro_tcp, tcp, 4) == 0
           && memcmp (gro_tcp + 8, tcp + 8, 8) == 0
           && seq == gro->nxt_seq && (gro->len + pl_len) <= GRO_MAX_SZ
-          && gro_seg_room (gro, pl_len))
+          && gro_seg_room (gro, pl_len) && gro->zc == zc
+          && (!zc || gro->seg_cnt < GRO_SEG_MAX))
         {
-          memcpy (gro->buf + gro->len, tcp + tcp_hl, pl_len);
+          if (zc)
+            {
+              gro->iov[gro->seg_cnt].iov_base = (void *)(tcp + tcp_hl);
+              gro->iov[gro->seg_cnt].iov_len = pl_len;
+              gro->seg_cnt++;
+            }
+          else
+            memcpy (gro->buf + gro->len, tcp + tcp_hl, pl_len);
           gro->len += pl_len;
           gro->nxt_seq += (uint32_t)pl_len;
           memcpy ((uint8_t *)gro_tcp + 8, tcp + 8, 8);
@@ -257,7 +288,17 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
       gro_ent_fls (tap_fd, gro);
     }
 
-  memcpy (gro->buf, frm, len);
+  gro->zc = zc;
+  gro->seg_cnt = 0;
+  if (zc)
+    {
+      memcpy (gro->hdr, frm, mac_hl + ip_hl + tcp_hl);
+      gro->iov[0].iov_base = (void *)(tcp + tcp_hl);
+      gro->iov[0].iov_len = pl_len;
+      gro->seg_cnt = 1;
+    }
+  else
+    memcpy (gro->buf, frm, len);
   gro->len = len;
   memset (gro->src_ip, 0, sizeof (gro->src_ip));
   memset (gro->dst_ip, 0, sizeof (gro->dst_ip));
@@ -280,7 +321,7 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
 
 static bool
 gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
-             bool is_v6)
+             bool is_v6, bool zc)
 {
   if (!tap_caps ()->udp_gso)
     return false;
@@ -299,7 +340,7 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
 
   if (gro->act)
     {
-      const uint8_t *gro_ip = gro->buf + gro->mac_hl;
+      const uint8_t *gro_ip = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
       const uint8_t *gro_udp = gro_ip + gro->ip_hl;
       if (gro->proto == GRO_PROTO_UDP && gro->is_v6 == is_v6
           && gro->sport == sp && gro->dport == dp
@@ -308,16 +349,34 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
           && memcmp (gro->dst_ip, is_v6 ? ip + 24 : ip + 16, is_v6 ? 16 : 4) == 0
           && memcmp (gro_udp, udp, 4) == 0 && gro->gso_sz == pl_len
           && (gro->len + pl_len) <= GRO_MAX_SZ
-          && gro_seg_room (gro, pl_len))
+          && gro_seg_room (gro, pl_len) && gro->zc == zc
+          && (!zc || gro->seg_cnt < GRO_SEG_MAX))
         {
-          memcpy (gro->buf + gro->len, udp + 8, pl_len);
+          if (zc)
+            {
+              gro->iov[gro->seg_cnt].iov_base = (void *)(udp + 8);
+              gro->iov[gro->seg_cnt].iov_len = pl_len;
+              gro->seg_cnt++;
+            }
+          else
+            memcpy (gro->buf + gro->len, udp + 8, pl_len);
           gro->len += pl_len;
           return true;
         }
       gro_ent_fls (tap_fd, gro);
     }
 
-  memcpy (gro->buf, frm, len);
+  gro->zc = zc;
+  gro->seg_cnt = 0;
+  if (zc)
+    {
+      memcpy (gro->hdr, frm, mac_hl + ip_hl + 8U);
+      gro->iov[0].iov_base = (void *)(udp + 8);
+      gro->iov[0].iov_len = pl_len;
+      gro->seg_cnt = 1;
+    }
+  else
+    memcpy (gro->buf, frm, len);
   gro->len = len;
   memset (gro->src_ip, 0, sizeof (gro->src_ip));
   memset (gro->dst_ip, 0, sizeof (gro->dst_ip));
@@ -337,7 +396,7 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
 }
 
 void
-gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len)
+gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len, bool zc)
 {
   if (!vnet_frm || vnet_len <= VNET_HL + ETH_HLEN)
     return;
@@ -361,13 +420,13 @@ gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len)
       if (ip6[6] == GRO_PROTO_TCP)
         {
           gro_fls_all_kind (tap_fd, GRO_PROTO_UDP, true);
-          if (gro_tcp_try (tap_fd, frm, len, mac_hl, true))
+          if (gro_tcp_try (tap_fd, frm, len, mac_hl, true, zc))
             return;
         }
       else if (ip6[6] == GRO_PROTO_UDP)
         {
           gro_fls_all_kind (tap_fd, GRO_PROTO_TCP, true);
-          if (gro_udp_try (tap_fd, frm, len, mac_hl, true))
+          if (gro_udp_try (tap_fd, frm, len, mac_hl, true, zc))
             return;
         }
       goto bypass;
@@ -384,13 +443,13 @@ gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len)
       if (ip4[9] == GRO_PROTO_TCP)
         {
           gro_fls_all_kind (tap_fd, GRO_PROTO_UDP, false);
-          if (gro_tcp_try (tap_fd, frm, len, mac_hl, false))
+          if (gro_tcp_try (tap_fd, frm, len, mac_hl, false, zc))
             return;
         }
       else if (ip4[9] == GRO_PROTO_UDP)
         {
           gro_fls_all_kind (tap_fd, GRO_PROTO_TCP, false);
-          if (gro_udp_try (tap_fd, frm, len, mac_hl, false))
+          if (gro_udp_try (tap_fd, frm, len, mac_hl, false, zc))
             return;
         }
       goto bypass;

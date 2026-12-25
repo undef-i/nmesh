@@ -102,12 +102,6 @@ pkt_enc_to (Cry *s, const uint8_t dst_mac[6], const uint8_t hdr[PKT_CH_SZ],
             const uint8_t *payload, size_t pl_len, uint8_t *buf,
             size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_mac))
-    {
-      if (out_len)
-        *out_len = 0;
-      return NULL;
-    }
   uint8_t nonce[PKT_NONCE_SZ], mac[PKT_MAC_SZ];
   uint8_t *ct_ptr = pkt_enc_stage (buf, hdr, payload, pl_len);
   if (cry_enc_to (s, dst_mac, ct_ptr, pl_len + PKT_CH_SZ, NULL, 0, nonce,
@@ -122,11 +116,11 @@ pkt_enc_to (Cry *s, const uint8_t dst_mac[6], const uint8_t hdr[PKT_CH_SZ],
 }
 
 uint8_t *
-data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
-                 uint8_t rel_f, uint8_t hop_c, uint64_t cnt,
-                 const uint8_t dst_mac[6], size_t *out_len)
+data_bld_zc_cnt_key (const CryKey *k, uint8_t *ipv6_ptr_start,
+                     size_t ipv6_len, uint8_t rel_f, uint8_t hop_c,
+                     uint64_t cnt, size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_mac))
+  if (!k || !k->is_val)
     {
       if (out_len)
         *out_len = 0;
@@ -139,8 +133,8 @@ data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_DATA, rel_f, hop_c, hdr);
   memcpy (inner_ptr, hdr, PKT_CH_SZ);
-  if (cry_enc_cnt_to (s, dst_mac, cnt, inner_ptr, pl_len + PKT_CH_SZ, NULL,
-                      0, pkt_ptr, pkt_ptr + PKT_NONCE_SZ, inner_ptr)
+  if (cry_key_enc_cnt (k, cnt, inner_ptr, pl_len + PKT_CH_SZ, NULL, 0,
+                       pkt_ptr, pkt_ptr + PKT_NONCE_SZ, inner_ptr)
       != 0)
     {
       if (out_len)
@@ -152,25 +146,38 @@ data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
 }
 
 uint8_t *
-data_bld_zc (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len, uint8_t rel_f,
-             uint8_t hop_c, const uint8_t dst_mac[6], size_t *out_len)
+data_bld_zc_cnt (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len,
+                 uint8_t rel_f, uint8_t hop_c, uint64_t cnt,
+                 const uint8_t dst_mac[6], size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_mac))
+  CryKey k;
+  if (!cry_tx_key_get (s, dst_mac, &k))
     {
       if (out_len)
         *out_len = 0;
       return NULL;
     }
+  uint8_t *out = data_bld_zc_cnt_key (&k, ipv6_ptr_start, ipv6_len, rel_f,
+                                      hop_c, cnt, out_len);
+  cry_key_clr (&k);
+  return out;
+}
+
+uint8_t *
+data_bld_zc (Cry *s, uint8_t *ipv6_ptr_start, size_t ipv6_len, uint8_t rel_f,
+             uint8_t hop_c, const uint8_t dst_mac[6], size_t *out_len)
+{
   return data_bld_zc_cnt (s, ipv6_ptr_start, ipv6_len, rel_f, hop_c,
                           cry_cnt_take (s, 1), dst_mac, out_len);
 }
 
 uint8_t *
-frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
-             size_t off, bool mf, uint8_t rel_f, const uint8_t dest_mac[6],
-             uint8_t hop_c, const uint8_t dst_mac[6], size_t *out_len)
+frag_bld_zc_key (Cry *s, const CryKey *k, uint8_t *chunk_ptr,
+                 size_t chunk_len, uint32_t msg_id, size_t off, bool mf,
+                 uint8_t rel_f, const uint8_t dest_mac[6], uint8_t hop_c,
+                 size_t *out_len)
 {
-  if (!cry_peer_ready (s, dst_mac))
+  if (!k || !k->is_val)
     {
       if (out_len)
         *out_len = 0;
@@ -197,8 +204,9 @@ frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
   uint8_t hdr[PKT_CH_SZ];
   hdr_bld (PT_FRAG, rel_f, hop_c, hdr);
   memcpy (inner_ptr, hdr, PKT_CH_SZ);
-  if (cry_enc_to (s, dst_mac, inner_ptr, pl_len + PKT_CH_SZ, NULL, 0,
-                  pkt_ptr, pkt_ptr + PKT_NONCE_SZ, inner_ptr)
+  if (cry_key_enc_cnt (k, cry_cnt_take (s, 1), inner_ptr,
+                       pl_len + PKT_CH_SZ, NULL, 0, pkt_ptr,
+                       pkt_ptr + PKT_NONCE_SZ, inner_ptr)
       != 0)
     {
       if (out_len)
@@ -207,6 +215,24 @@ frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
     }
   *out_len = PKT_HDR_SZ + pl_len;
   return pkt_ptr;
+}
+
+uint8_t *
+frag_bld_zc (Cry *s, uint8_t *chunk_ptr, size_t chunk_len, uint32_t msg_id,
+             size_t off, bool mf, uint8_t rel_f, const uint8_t dest_mac[6],
+             uint8_t hop_c, const uint8_t dst_mac[6], size_t *out_len)
+{
+  CryKey k;
+  if (!cry_tx_key_get (s, dst_mac, &k))
+    {
+      if (out_len)
+        *out_len = 0;
+      return NULL;
+    }
+  uint8_t *out = frag_bld_zc_key (s, &k, chunk_ptr, chunk_len, msg_id, off,
+                                  mf, rel_f, dest_mac, hop_c, out_len);
+  cry_key_clr (&k);
+  return out;
 }
 
 uint8_t *
@@ -273,6 +299,143 @@ pkt_hdr_fill (const uint8_t *pt, size_t ct_len, PktHdr *hdr_out,
   hdr_out->hop_c = pt[1];
   *pt_out = (uint8_t *)pt + PKT_CH_SZ;
   *pt_len_out = ct_len - PKT_CH_SZ;
+}
+
+int
+pkt_dec_key (const CryKey *k, uint8_t *raw, size_t raw_len, PktHdr *hdr_out,
+             uint8_t **pt_out, size_t *pt_len_out)
+{
+  const uint8_t *nonce, *mac, *ct;
+  size_t ct_len;
+  uint8_t *pt;
+  if (pkt_dec_prep (raw, raw_len, NULL, 0, &nonce, &mac, &ct, &ct_len, &pt)
+      != 0)
+    return -1;
+  if (cry_key_dec (k, ct, ct_len, NULL, 0, nonce, mac, pt) != 0)
+    return -1;
+  pkt_hdr_fill (pt, ct_len, hdr_out, pt_out, pt_len_out);
+  return 0;
+}
+
+bool
+data_bld_zc_cnt_key4 (const CryKey *k, uint8_t *frame[4], size_t frame_len[4],
+                      uint8_t rel_f, uint8_t hop_c, uint64_t cnt[4],
+                      uint8_t *out_ptr[4], size_t out_len[4])
+{
+  if (!k || !k->is_val)
+    return false;
+  CryEncItm itm[4];
+  for (int j = 0; j < 4; j++)
+    {
+      uint8_t *inner_ptr = frame[j] - PKT_CH_SZ;
+      hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
+      itm[j].pt = inner_ptr;
+      itm[j].pt_len = frame_len[j] + PKT_CH_SZ;
+      itm[j].ad = NULL;
+      itm[j].ad_len = 0;
+      itm[j].cnt = cnt[j];
+      itm[j].nonce = frame[j] - PKT_HDR_SZ;
+      itm[j].mac = frame[j] - PKT_HDR_SZ + PKT_NONCE_SZ;
+      itm[j].ct = inner_ptr;
+      itm[j].pt2 = NULL;
+      itm[j].pt2_len = 0;
+      itm[j].ct2 = NULL;
+      out_ptr[j] = frame[j] - PKT_HDR_SZ;
+      out_len[j] = PKT_HDR_SZ + frame_len[j];
+    }
+  return cry_key_enc_cnt4 (k, itm) == 0;
+}
+
+bool
+data_bld_seg_key (const CryKey *k, uint8_t *head, size_t head_len,
+                  uint8_t *pl, size_t pl_len, uint8_t rel_f, uint8_t hop_c,
+                  uint64_t cnt, uint8_t **out_ptr, size_t *out_len)
+{
+  if (!k || !k->is_val)
+    return false;
+  uint8_t *inner_ptr = head - PKT_CH_SZ;
+  hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
+  if (cry_key_enc_cnt2 (k, cnt, inner_ptr, head_len + PKT_CH_SZ, pl, pl_len,
+                        head - PKT_HDR_SZ,
+                        head - PKT_HDR_SZ + PKT_NONCE_SZ, inner_ptr)
+      != 0)
+    return false;
+  *out_ptr = head - PKT_HDR_SZ;
+  *out_len = PKT_HDR_SZ + head_len;
+  return true;
+}
+
+bool
+data_bld_seg_key4 (const CryKey *k, uint8_t *head[4], size_t head_len[4],
+                   uint8_t *pl[4], size_t pl_len[4], uint8_t rel_f,
+                   uint8_t hop_c, uint64_t cnt[4], uint8_t *out_ptr[4],
+                   size_t out_len[4])
+{
+  if (!k || !k->is_val)
+    return false;
+  CryEncItm itm[4];
+  for (int j = 0; j < 4; j++)
+    {
+      uint8_t *inner_ptr = head[j] - PKT_CH_SZ;
+      hdr_bld (PT_DATA, rel_f, hop_c, inner_ptr);
+      itm[j].pt = inner_ptr;
+      itm[j].pt_len = head_len[j] + PKT_CH_SZ;
+      itm[j].pt2 = pl[j];
+      itm[j].pt2_len = pl_len[j];
+      itm[j].ad = NULL;
+      itm[j].ad_len = 0;
+      itm[j].cnt = cnt[j];
+      itm[j].nonce = head[j] - PKT_HDR_SZ;
+      itm[j].mac = head[j] - PKT_HDR_SZ + PKT_NONCE_SZ;
+      itm[j].ct = inner_ptr;
+      itm[j].ct2 = pl[j];
+      out_ptr[j] = head[j] - PKT_HDR_SZ;
+      out_len[j] = PKT_HDR_SZ + head_len[j];
+    }
+  return cry_key_enc_cnt4 (k, itm) == 0;
+}
+
+void
+pkt_dec_key4 (const CryKey *k, uint8_t *raw[4], size_t raw_len[4],
+              PktHdr hdr_out[4], uint8_t *pt_out[4], size_t pt_len_out[4],
+              int rc[4])
+{
+  CryDecItm itm[4];
+  for (int j = 0; j < 4; j++)
+    {
+      rc[j] = -1;
+      const uint8_t *nonce, *mac, *ct;
+      size_t ct_len;
+      uint8_t *pt;
+      if (pkt_dec_prep (raw[j], raw_len[j], NULL, 0, &nonce, &mac, &ct,
+                        &ct_len, &pt)
+          != 0)
+        {
+          itm[j].ct = raw[j];
+          itm[j].ct_len = 0;
+          itm[j].ad = NULL;
+          itm[j].ad_len = 0;
+          itm[j].nonce = raw[j];
+          itm[j].mac = raw[j];
+          itm[j].pt = raw[j];
+          continue;
+        }
+      itm[j].ct = ct;
+      itm[j].ct_len = ct_len;
+      itm[j].ad = NULL;
+      itm[j].ad_len = 0;
+      itm[j].nonce = nonce;
+      itm[j].mac = mac;
+      itm[j].pt = pt;
+    }
+  cry_key_dec4 (k, itm);
+  for (int j = 0; j < 4; j++)
+    if (itm[j].rc == 0)
+      {
+        pkt_hdr_fill (itm[j].pt, itm[j].ct_len, &hdr_out[j], &pt_out[j],
+                      &pt_len_out[j]);
+        rc[j] = 0;
+      }
 }
 
 int

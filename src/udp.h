@@ -37,6 +37,7 @@ typedef struct
   uint8_t (*gro_buf_arr)[65535U];
   bool gso_en;
   bool gro_en;
+  int rx_gro_cap;
   pthread_mutex_t tx_mtx;
   _Atomic bool pend_want;
 } Udp;
@@ -47,6 +48,8 @@ typedef struct
   uint16_t dst_port;
   uint8_t *data;
   size_t data_len;
+  uint8_t *data2;
+  size_t data2_len;
 } UdpMsg;
 
 typedef struct

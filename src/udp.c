@@ -211,8 +211,18 @@ udp_tx_1 (Udp *s, const UdpMsg *m)
   addr.sin6_family = AF_INET6;
   addr.sin6_port = htons (m->dst_port);
   ip_to_v6m (m->dst_ip, addr.sin6_addr.s6_addr);
-  ssize_t tx1 = sendto (s->fd, m->data, m->data_len, 0,
-                        (struct sockaddr *)&addr, sizeof (addr));
+  struct iovec iov[2];
+  iov[0].iov_base = m->data;
+  iov[0].iov_len = m->data_len;
+  iov[1].iov_base = m->data2;
+  iov[1].iov_len = m->data2_len;
+  struct msghdr mh;
+  memset (&mh, 0, sizeof (mh));
+  mh.msg_name = &addr;
+  mh.msg_namelen = sizeof (addr);
+  mh.msg_iov = iov;
+  mh.msg_iovlen = m->data2_len > 0 ? 2 : 1;
+  ssize_t tx1 = sendmsg (s->fd, &mh, 0);
   if (tx1 >= 0)
     return 1;
   if (is_err_tns (errno))
@@ -226,7 +236,7 @@ udp_tx_1 (Udp *s, const UdpMsg *m)
   if (errno == EMSGSIZE)
     {
       if (g_emsg_cb)
-        g_emsg_cb (m->dst_ip, m->dst_port, m->data_len);
+        g_emsg_cb (m->dst_ip, m->dst_port, m->data_len + m->data2_len);
       udp_drop_x_note (1);
       return 0;
     }
@@ -330,7 +340,7 @@ udp_gso_grp_fit (const UdpMsg *head, const UdpMsg *msg, size_t seg_len,
 {
   if (!head || !msg || seg_len == 0 || seg_cnt >= UDP_GSO_MAX_SEGS)
     return false;
-  if (msg->data_len != seg_len)
+  if (msg->data_len + msg->data2_len != seg_len)
     return false;
   if (msg->dst_port != head->dst_port)
     return false;
@@ -346,7 +356,8 @@ udp_gso_has_run (UdpMsg *msgs, int cnt)
 {
   for (int i = 1; i < cnt; i++)
     {
-      if (msgs[i].data_len == msgs[i - 1].data_len
+      if (msgs[i].data_len + msgs[i].data2_len
+              == msgs[i - 1].data_len + msgs[i - 1].data2_len
           && msgs[i].dst_port == msgs[i - 1].dst_port
           && memcmp (msgs[i].dst_ip, msgs[i - 1].dst_ip, 16) == 0)
         return true;
@@ -361,13 +372,13 @@ udp_gso_tx_seq (Udp *s, UdpMsg *msgs, int cnt)
   for (int i = 0; i < cnt;)
     {
       int grp_cnt = 1;
-      size_t seg_len = msgs[i].data_len;
+      size_t seg_len = msgs[i].data_len + msgs[i].data2_len;
       size_t tot_len = seg_len;
       while ((i + grp_cnt) < cnt
              && udp_gso_grp_fit (&msgs[i], &msgs[i + grp_cnt], seg_len,
                                  tot_len, grp_cnt))
         {
-          tot_len += msgs[i + grp_cnt].data_len;
+          tot_len += msgs[i + grp_cnt].data_len + msgs[i + grp_cnt].data2_len;
           grp_cnt++;
         }
       if (grp_cnt < 2 || seg_len == 0)
@@ -384,11 +395,19 @@ udp_gso_tx_seq (Udp *s, UdpMsg *msgs, int cnt)
       addr.sin6_port = htons (msgs[i].dst_port);
       ip_to_v6m (msgs[i].dst_ip, addr.sin6_addr.s6_addr);
 
-      struct iovec iov_arr[UDP_GSO_MAX_SEGS];
+      struct iovec iov_arr[UDP_GSO_MAX_SEGS * 2];
+      int iov_cnt = 0;
       for (int j = 0; j < grp_cnt; j++)
         {
-          iov_arr[j].iov_base = msgs[i + j].data;
-          iov_arr[j].iov_len = msgs[i + j].data_len;
+          iov_arr[iov_cnt].iov_base = msgs[i + j].data;
+          iov_arr[iov_cnt].iov_len = msgs[i + j].data_len;
+          iov_cnt++;
+          if (msgs[i + j].data2_len > 0)
+            {
+              iov_arr[iov_cnt].iov_base = msgs[i + j].data2;
+              iov_arr[iov_cnt].iov_len = msgs[i + j].data2_len;
+              iov_cnt++;
+            }
         }
       char cmsg_buf[CMSG_SPACE (sizeof (uint16_t))];
       memset (cmsg_buf, 0, sizeof (cmsg_buf));
@@ -397,7 +416,7 @@ udp_gso_tx_seq (Udp *s, UdpMsg *msgs, int cnt)
       msg.msg_name = &addr;
       msg.msg_namelen = sizeof (addr);
       msg.msg_iov = iov_arr;
-      msg.msg_iovlen = (size_t)grp_cnt;
+      msg.msg_iovlen = (size_t)iov_cnt;
       msg.msg_control = cmsg_buf;
       msg.msg_controllen = sizeof (cmsg_buf);
 
@@ -470,7 +489,7 @@ udp_gso_tx (Udp *s, UdpMsg *msgs, int cnt)
 {
   static struct mmsghdr msg_arr[BATCH_MAX];
   static struct sockaddr_in6 addr_arr[BATCH_MAX];
-  static struct iovec iov_arr[BATCH_MAX * UDP_GSO_MAX_SEGS];
+  static struct iovec iov_arr[BATCH_MAX * 2];
   static char cmsg_arr[BATCH_MAX][CMSG_SPACE (sizeof (uint16_t))];
   static int grp_bgn[BATCH_MAX];
   static int grp_cnt_arr[BATCH_MAX];
@@ -480,13 +499,13 @@ udp_gso_tx (Udp *s, UdpMsg *msgs, int cnt)
   for (int i = 0; i < cnt;)
     {
       int grp_cnt = 1;
-      size_t seg_len = msgs[i].data_len;
+      size_t seg_len = msgs[i].data_len + msgs[i].data2_len;
       size_t tot_len = seg_len;
       while ((i + grp_cnt) < cnt
              && udp_gso_grp_fit (&msgs[i], &msgs[i + grp_cnt], seg_len,
                                  tot_len, grp_cnt))
         {
-          tot_len += msgs[i + grp_cnt].data_len;
+          tot_len += msgs[i + grp_cnt].data_len + msgs[i + grp_cnt].data2_len;
           grp_cnt++;
         }
 
@@ -502,13 +521,21 @@ udp_gso_tx (Udp *s, UdpMsg *msgs, int cnt)
       msg_arr[grp_idx].msg_hdr.msg_name = &addr_arr[grp_idx];
       msg_arr[grp_idx].msg_hdr.msg_namelen = sizeof (addr_arr[grp_idx]);
       msg_arr[grp_idx].msg_hdr.msg_iov = &iov_arr[iov_idx];
-      msg_arr[grp_idx].msg_hdr.msg_iovlen = (size_t)grp_cnt;
 
+      int grp_iov = 0;
       for (int j = 0; j < grp_cnt; j++)
         {
-          iov_arr[iov_idx + j].iov_base = msgs[i + j].data;
-          iov_arr[iov_idx + j].iov_len = msgs[i + j].data_len;
+          iov_arr[iov_idx + grp_iov].iov_base = msgs[i + j].data;
+          iov_arr[iov_idx + grp_iov].iov_len = msgs[i + j].data_len;
+          grp_iov++;
+          if (msgs[i + j].data2_len > 0)
+            {
+              iov_arr[iov_idx + grp_iov].iov_base = msgs[i + j].data2;
+              iov_arr[iov_idx + grp_iov].iov_len = msgs[i + j].data2_len;
+              grp_iov++;
+            }
         }
+      msg_arr[grp_idx].msg_hdr.msg_iovlen = (size_t)grp_iov;
 
       if (grp_cnt >= 2 && seg_len > 0)
         {
@@ -524,7 +551,7 @@ udp_gso_tx (Udp *s, UdpMsg *msgs, int cnt)
               = CMSG_SPACE (sizeof (uint16_t));
         }
 
-      iov_idx += grp_cnt;
+      iov_idx += grp_iov;
       i += grp_cnt;
     }
 
@@ -606,7 +633,7 @@ udp_pend_add (Udp *s, const UdpMsg *m)
 {
   if (!s || !m)
     return -1;
-  if (m->data_len > UDP_PL_MAX)
+  if (m->data_len + m->data2_len > UDP_PL_MAX)
     return -1;
   if (!s->pend_arr || s->pend_cnt >= s->pend_cap)
     return 0;
@@ -614,8 +641,10 @@ udp_pend_add (Udp *s, const UdpMsg *m)
   UdpPMsg *pm = &s->pend_arr[idx];
   memcpy (pm->dst_ip, m->dst_ip, 16);
   pm->dst_port = m->dst_port;
-  pm->data_len = m->data_len;
+  pm->data_len = m->data_len + m->data2_len;
   memcpy (pm->data, m->data, m->data_len);
+  if (m->data2_len > 0)
+    memcpy (pm->data + m->data_len, m->data2, m->data2_len);
   s->pend_cnt++;
   atomic_store_explicit (&s->pend_want, true, memory_order_relaxed);
   return 1;
@@ -778,6 +807,7 @@ udp_init (Udp *s, uint16_t *port)
     int gro = 1;
     if (setsockopt (s->fd, IPPROTO_UDP, UDP_GRO, &gro, sizeof (gro)) == 0)
       s->gro_en = true;
+      s->rx_gro_cap = 8;
   }
 #endif
   s->rx_split_drn_bufs = calloc (BATCH_MAX, sizeof (*s->rx_split_drn_bufs));
@@ -892,20 +922,22 @@ udp_tx_arr_lckd (Udp *s, UdpMsg *msgs, int cnt)
 #endif
   static struct mmsghdr msg_arr[BATCH_MAX];
   static struct sockaddr_in6 addr_arr[BATCH_MAX];
-  static struct iovec iovs[BATCH_MAX];
+  static struct iovec iovs[BATCH_MAX * 2];
   for (int i = 0; i < cnt; i++)
     {
       memset (&addr_arr[i], 0, sizeof (addr_arr[i]));
       addr_arr[i].sin6_family = AF_INET6;
       addr_arr[i].sin6_port = htons (msgs[i].dst_port);
       ip_to_v6m (msgs[i].dst_ip, addr_arr[i].sin6_addr.s6_addr);
-      iovs[i].iov_base = msgs[i].data;
-      iovs[i].iov_len = msgs[i].data_len;
+      iovs[i * 2].iov_base = msgs[i].data;
+      iovs[i * 2].iov_len = msgs[i].data_len;
+      iovs[i * 2 + 1].iov_base = msgs[i].data2;
+      iovs[i * 2 + 1].iov_len = msgs[i].data2_len;
       memset (&msg_arr[i], 0, sizeof (msg_arr[i]));
       msg_arr[i].msg_hdr.msg_name = &addr_arr[i];
       msg_arr[i].msg_hdr.msg_namelen = sizeof (addr_arr[i]);
-      msg_arr[i].msg_hdr.msg_iov = &iovs[i];
-      msg_arr[i].msg_hdr.msg_iovlen = 1;
+      msg_arr[i].msg_hdr.msg_iov = &iovs[i * 2];
+      msg_arr[i].msg_hdr.msg_iovlen = msgs[i].data2_len > 0 ? 2 : 1;
     }
   int tx_cnt = 0;
   while (tx_cnt < cnt)
@@ -1025,7 +1057,12 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
         }
       gro_init = true;
     }
-  for (int i = 0; i < (m_cnt - out_cnt); i++)
+  int gro_want = m_cnt - out_cnt;
+  if (s->rx_gro_cap > 0 && gro_want > s->rx_gro_cap)
+    gro_want = s->rx_gro_cap;
+  int out_bgn = out_cnt;
+  uint32_t split_bgn = s->rx_split_cnt;
+  for (int i = 0; i < gro_want; i++)
     {
       gro_iovs[i].iov_base = s->gro_buf_arr[i];
       gro_iovs[i].iov_len = sizeof (s->gro_buf_arr[i]);
@@ -1035,7 +1072,7 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
       gro_msg_arr[i].msg_hdr.msg_controllen = sizeof (gro_cmsg_arr[i]);
       gro_msg_arr[i].msg_len = 0;
     }
-  int rx_cnt = recvmmsg (s->fd, gro_msg_arr, m_cnt - out_cnt, MSG_DONTWAIT, NULL);
+  int rx_cnt = recvmmsg (s->fd, gro_msg_arr, gro_want, MSG_DONTWAIT, NULL);
   if (rx_cnt < 0)
     {
       if (errno == EAGAIN || errno == EWOULDBLOCK)
@@ -1104,6 +1141,20 @@ udp_rx_pkt_arr (Udp *s, UdpRxPkt pkt_arr[], int m_cnt)
           off += chunk_len;
         }
     }
+  if (rx_cnt > 0)
+    {
+      int produced = (out_cnt - out_bgn)
+                     + (int)(s->rx_split_cnt - split_bgn);
+      if (produced > 0)
+        {
+          int cap = (m_cnt * rx_cnt) / produced;
+          if (cap < 1)
+            cap = 1;
+          if (cap > BATCH_MAX)
+            cap = BATCH_MAX;
+          s->rx_gro_cap = cap;
+        }
+    }
   return out_cnt;
 }
 
@@ -1116,6 +1167,8 @@ udp_tx (Udp *s, const uint8_t dst_ip[16], uint16_t dst_port,
   msg.dst_port = dst_port;
   msg.data = (uint8_t *)data;
   msg.data_len = data_len;
+  msg.data2 = NULL;
+  msg.data2_len = 0;
   return udp_tx_arr (s, &msg, 1);
 }
 

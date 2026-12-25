@@ -12,33 +12,18 @@
 
 typedef struct
 {
-  size_t len;
-  uint8_t buf[TAP_F_MAX + TAP_HR + TAP_TR];
-} TapSlot;
-
-typedef struct
-{
   int tap_fd;
   int note_fd;
+  int wake_fd;
   int stop_fd;
   Udp *udp;
   Cry *cry_ctx;
   uint64_t sid;
-  pthread_t tid_arr[2];
-  bool tid_on[2];
+  pthread_t tid;
+  bool tid_on;
   atomic_bool stop_req;
   pthread_rwlock_t snap_lk;
   bool snap_lk_init;
-  pthread_mutex_t q_mtx;
-  bool q_mtx_init;
-  pthread_cond_t q_ne;
-  bool q_ne_init;
-  pthread_cond_t q_nf;
-  bool q_nf_init;
-  uint32_t q_head;
-  uint32_t q_tail;
-  uint32_t q_cnt;
-  TapSlot *q_arr;
   Rt rt;
   Cfg cfg;
 } TapPipe;
