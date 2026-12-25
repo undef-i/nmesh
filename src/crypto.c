@@ -133,7 +133,11 @@ ag_cpuid_aesni (void)
   unsigned int a, b, c, d;
   if (!__get_cpuid (1, &a, &b, &c, &d))
     return false;
-  return (c & bit_AES) != 0;
+  if ((c & (bit_AES | bit_AVX | bit_OSXSAVE)) != (bit_AES | bit_AVX | bit_OSXSAVE))
+    return false;
+  unsigned int xlo, xhi;
+  __asm__ volatile ("xgetbv" : "=a" (xlo), "=d" (xhi) : "c" (0));
+  return (xlo & 0x6) == 0x6;
 }
 #endif
 
@@ -644,7 +648,7 @@ ag_dec4_soft (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
 }
 
 #if defined(__x86_64__)
-__attribute__ ((target ("aes"))) static inline void
+__attribute__ ((target ("aes,avx"))) static inline void
 agh_upd (__m128i st[6], __m128i d)
 {
   __m128i tmp = st[5];
@@ -656,7 +660,7 @@ agh_upd (__m128i st[6], __m128i d)
   st[0] = _mm_xor_si128 (_mm_aesenc_si128 (tmp, st[0]), d);
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_init (__m128i st[6], const uint8_t key[AG_KEY_SZ],
           const uint8_t nonce[AG_NONCE_SZ])
 {
@@ -689,7 +693,7 @@ agh_init (__m128i st[6], const uint8_t key[AG_KEY_SZ],
     }
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_absorb_ad (__m128i st[6], const uint8_t *ad, size_t ad_len)
 {
   size_t i = 0;
@@ -703,7 +707,7 @@ agh_absorb_ad (__m128i st[6], const uint8_t *ad, size_t ad_len)
     }
 }
 
-__attribute__ ((target ("aes"))) static inline __m128i
+__attribute__ ((target ("aes,avx"))) static inline __m128i
 agh_ks (const __m128i st[6])
 {
   return _mm_xor_si128 (
@@ -711,7 +715,7 @@ agh_ks (const __m128i st[6])
       _mm_and_si128 (st[2], st[3]));
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_mac (__m128i st[6], uint8_t mac[AG_MAC_SZ], uint64_t ad_len,
          uint64_t m_len)
 {
@@ -726,7 +730,7 @@ agh_mac (__m128i st[6], uint8_t mac[AG_MAC_SZ], uint64_t ad_len,
                     _mm_xor_si128 (_mm_xor_si128 (st[5], st[4]), st[3]));
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
              size_t pt_len, const uint8_t *ad, size_t ad_len,
              const uint8_t nonce[AG_NONCE_SZ],
@@ -757,7 +761,7 @@ agh_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
   agh_mac (st, mac, ad_len, pt_len);
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
               const uint8_t *pt, size_t pt_len, uint8_t *pt2, size_t pt2_len,
               const uint8_t nonce[AG_NONCE_SZ],
@@ -831,7 +835,7 @@ agh_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
   agh_mac (st, mac, 0, tot);
 }
 
-__attribute__ ((target ("aes"))) static int
+__attribute__ ((target ("aes,avx"))) static int
 agh_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
              const uint8_t mac[AG_MAC_SZ], const uint8_t *ad, size_t ad_len,
              const uint8_t nonce[AG_NONCE_SZ],
@@ -870,7 +874,7 @@ agh_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
     }
   return 0;
 }
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_init2 (__m128i st[2][6], const uint8_t key[AG_KEY_SZ],
            const uint8_t *nonce[2])
 {
@@ -907,7 +911,7 @@ agh_init2 (__m128i st[2][6], const uint8_t key[AG_KEY_SZ],
       agh_upd (st[j], d[j][i & 3]);
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_absorb_ad2 (__m128i st[2][6], const uint8_t *ad[2], const size_t ad_len[2])
 {
   size_t max_blk = 0;
@@ -930,7 +934,7 @@ agh_absorb_ad2 (__m128i st[2][6], const uint8_t *ad[2], const size_t ad_len[2])
       }
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_mac2 (__m128i st[2][6], uint8_t *mac[2], const size_t ad_len[2],
           const size_t m_len[2])
 {
@@ -954,7 +958,7 @@ agh_mac2 (__m128i st[2][6], uint8_t *mac[2], const size_t ad_len[2],
     }
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
               const uint8_t *pt[2], const size_t pt_len[2],
               uint8_t *pt2[2], const size_t pt2_len[2],
@@ -964,6 +968,36 @@ agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
   __m128i st[2][6];
   agh_init2 (st, key, nonce);
   agh_absorb_ad2 (st, ad, ad_len);
+  if (!pt2_len[0] && !pt2_len[1] && pt_len[0] == pt_len[1])
+    {
+      size_t len = pt_len[0];
+      size_t i = 0;
+      for (; i + 16 <= len; i += 16)
+        for (int j = 0; j < 2; j++)
+          {
+            __m128i m = _mm_loadu_si128 (
+                (const __m128i *)(const void *)(pt[j] + i));
+            _mm_storeu_si128 ((__m128i *)(void *)(ct[j] + i),
+                              _mm_xor_si128 (agh_ks (st[j]), m));
+            agh_upd (st[j], m);
+          }
+      for (int j = 0; j < 2; j++)
+        if (len % 16)
+          {
+            uint8_t pad[16] = { 0 };
+            memcpy (pad, pt[j] + i, len % 16);
+            __m128i m
+                = _mm_loadu_si128 ((const __m128i *)(const void *)pad);
+            uint8_t out[16];
+            _mm_storeu_si128 ((__m128i *)(void *)out,
+                              _mm_xor_si128 (agh_ks (st[j]), m));
+            memcpy (ct[j] + i, out, len % 16);
+            agh_upd (st[j], m);
+          }
+      size_t tot2[2] = { len, len };
+      agh_mac2 (st, mac, ad_len, tot2);
+      return;
+    }
   size_t tot[2];
   size_t max_blk = 0;
   for (int j = 0; j < 2; j++)
@@ -1043,7 +1077,7 @@ agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
   agh_mac2 (st, mac, ad_len, tot);
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
               const uint8_t *mac[2], const uint8_t *ad[2],
               const size_t ad_len[2], const uint8_t *nonce[2],
@@ -1096,7 +1130,7 @@ agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
     }
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
               const uint8_t *pt[4], const size_t pt_len[4],
               uint8_t *pt2[4], const size_t pt2_len[4],
@@ -1109,7 +1143,7 @@ agh_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
                 pt2_len + 2, ad + 2, ad_len + 2, nonce + 2, key);
 }
 
-__attribute__ ((target ("aes"))) static void
+__attribute__ ((target ("aes,avx"))) static void
 agh_dec4_det (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
               const uint8_t *mac[4], const uint8_t *ad[4],
               const size_t ad_len[4], const uint8_t *nonce[4],
