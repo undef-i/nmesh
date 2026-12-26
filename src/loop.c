@@ -1302,6 +1302,7 @@ typedef struct
 {
   char dst[INET6_ADDRSTRLEN + 2];
   char path[832];
+  char via[INET6_ADDRSTRLEN + 2];
   char st[10];
   char mtu[64];
   char metric_s[16];
@@ -1364,7 +1365,10 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
   char ep_str[64];
   fmt_ep (ep_str, sizeof (ep_str), p->ep_ip, p->ep_port);
   if (p->r2d == 0)
-    snprintf (row->path, sizeof (row->path), "%s (%s)", dst_str, ep_str);
+    {
+      snprintf (row->path, sizeof (row->path), "%s", dst_str);
+      snprintf (row->via, sizeof (row->via), "%s", dst_str);
+    }
   else if (p->path_len > 0)
     {
       size_t off = 0;
@@ -1376,22 +1380,19 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
           char id_str[INET6_ADDRSTRLEN];
           fmt_id (id_str, sizeof (id_str), p->path[pi]);
           int w = snprintf (row->path + off, sizeof (row->path) - off,
-                            "%s%s", pi ? " > " : "", id_str);
+                            "%s%s", pi ? " " : "", id_str);
           if (w < 0)
             break;
           off += (size_t)w;
         }
-      size_t used = strlen (row->path);
-      if (used < sizeof (row->path))
-        snprintf (row->path + used, sizeof (row->path) - used, " (%s)",
-                  ep_str);
+      fmt_id (row->via, sizeof (row->via), p->path[0]);
     }
   else
     {
       char nh_str[INET6_ADDRSTRLEN];
       fmt_mac (nh_str, sizeof (nh_str), p->nhop_mac);
-      snprintf (row->path, sizeof (row->path), "%s > %s (%s)", nh_str,
-                dst_str, ep_str);
+      snprintf (row->path, sizeof (row->path), "%s %s", nh_str, dst_str);
+      snprintf (row->via, sizeof (row->via), "%s", nh_str);
     }
   strcpy (row->st, p->state == RT_ACT   ? "active"
                    : p->state == RT_PND ? "pending"
@@ -1424,7 +1425,7 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
   else
     snprintf (row->rtt_s, sizeof (row->rtt_s), "%dms", row->rtt);
   uint32_t loss_pct = 0;
-  if (!use_tcp && p->r2d != 0 && rt_show_loss (rt, dst, &dec, &loss_pct))
+  if (!use_tcp && rt_show_loss (rt, dst, &dec, &loss_pct))
     {
       row->loss = (int)loss_pct;
       snprintf (row->loss_s, sizeof (row->loss_s), "%u%%", loss_pct);
@@ -5085,14 +5086,16 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
                          : (cfg->tap_mode == TAP_MODE_PIPE ? "pipe"
                                                            : "auto");
     const TapCaps *caps = tap_caps ();
-    STATUS_PUT ("node: mac=%s port=%u transport=%s tap=%s p2p=%s mtu=%u "
-                "up=%llus gso: tcp=%d udp=%d sndbuf=%d txq=%d\n",
-                addr_str, (unsigned)cfg->port, tp_str, tm_str,
-                cfg->p2p ? "on" : "off", (unsigned)cfg->mtu,
-                (unsigned long long)(up_ms / 1000ULL),
-                caps->tcp_gso ? 1 : 0, caps->udp_gso ? 1 : 0,
-                caps->sndbuf_ok ? 1 : 0, caps->txq_ok ? 1 : 0);
-    STATUS_PUT ("crypto: mode=%s\n", cfg->auth_ibs ? "ibs" : "psk");
+    STATUS_PUT ("node:\n  mac=%s port=%u mtu=%u up=%llus\n"
+                "  transport=%s tap=%s p2p=%s auth=%s\n"
+                "  cap=%s%s%s%s\n",
+                addr_str, (unsigned)cfg->port, (unsigned)cfg->mtu,
+                (unsigned long long)(up_ms / 1000ULL), tp_str, tm_str,
+                cfg->p2p ? "on" : "off", cfg->auth_ibs ? "ibs" : "psk",
+                caps->tcp_gso ? "gso-tcp," : "",
+                caps->udp_gso ? "gso-udp," : "",
+                caps->sndbuf_ok ? "sndbuf," : "",
+                caps->txq_ok ? "txq" : "");
   }
 
   typedef struct
@@ -5192,7 +5195,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
           char peer[INET6_ADDRSTRLEN];
           char ep[64];
           char st[10];
-          char adm[24];
+          char adm[160];
           char mtu[40];
           char rtt[16];
           char loss[16];
@@ -5226,11 +5229,24 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
                 adm_lock (adm);
                 AdmEnt *ae = adm_fnd (adm, re->mac);
                 if (ae)
-                  ast = ae->st;
+                  {
+                    ast = ae->st;
+                    snprintf (lr->adm, sizeof (lr->adm),
+                              "adm=%s\n    sid=%llx chal=%llu\n    drop: ibs=%llu token=%llu cookie=%llu state=%llu ep-switch=%llu",
+                              adm_st_name (ast),
+                              (unsigned long long)ae->sid,
+                              (unsigned long long)ae->chal_cnt,
+                              (unsigned long long)ae->drop_ibs,
+                              (unsigned long long)ae->drop_tok,
+                              (unsigned long long)ae->drop_ckie,
+                              (unsigned long long)ae->drop_state,
+                              (unsigned long long)ae->ep_sw);
+                  }
+                else
+                  snprintf (lr->adm, sizeof (lr->adm), "adm=%s",
+                            adm_st_name (ast));
                 adm_unlock (adm);
               }
-              snprintf (lr->adm, sizeof (lr->adm), "adm=%s",
-                        adm_st_name (ast));
             }
             if (re->mtu_ukb > re->mtu_lkg)
               snprintf (lr->mtu, sizeof (lr->mtu), "[%u, %u]",
@@ -5262,14 +5278,11 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
             if ((int)strlen (lr->loss) > w_lloss)
               w_lloss = (int)strlen (lr->loss);
           }
-        STATUS_PUT ("%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s\n", w_peer,
-                    "peer", w_ep, "ep", w_lst, "state", w_ladm, "adm",
-                    w_lmtu, "mtu", w_lrtt, "rtt", w_lloss, "loss");
+        STATUS_PUT ("peer:\n");
         for (int k = 0; k < l_cnt; k++)
-          STATUS_PUT ("%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s\n", w_peer,
-                      lrows[k].peer, w_ep, lrows[k].ep, w_lst, lrows[k].st,
-                      w_ladm, lrows[k].adm, w_lmtu, lrows[k].mtu, w_lrtt,
-                      lrows[k].rtt, w_lloss, lrows[k].loss);
+          STATUS_PUT ("  %s\n    ep=%s state=%s %s\n    mtu=%s rtt=%s loss=%s\n",
+                      lrows[k].peer, lrows[k].ep, lrows[k].st, lrows[k].adm,
+                      lrows[k].mtu, lrows[k].rtt, lrows[k].loss);
         free (lrows);
       }
     free (lre);
@@ -5330,7 +5343,10 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
           if (p == sel || p->state == RT_DED)
             continue;
           RRow *row = &rows[r_cnt++];
-          row->dst[0] = '\0';
+          if (r_cnt - 1 == dst_start)
+            fmt_mac (row->dst, sizeof (row->dst), map->mac);
+          else
+            row->dst[0] = '\0';
           status_row_fill (row, rt, cfg, map->mac, p);
         }
       if (r_cnt - cand_start > 1)
@@ -5392,68 +5408,51 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
         m_loss = (int)strlen (row->loss_s);
     }
 
-  STATUS_PUT ("fib: active: %d/%u, static: %d, unmapped: %d\n", act_map_cnt,
+  STATUS_PUT ("fib: active=%d/%u static=%d unmapped=%d\n", act_map_cnt,
               (uint32_t)rt->cnt, pool->cnt, um_cnt);
   uint64_t udp_drops[4];
   udp_drop_get (udp_drops);
-  STATUS_PUT ("ctrl: adv_tx=%llu ping_tx=%llu pong_tx=%llu hp_tx=%llu now_tx=%s now_rx=%s avg_tx=%s avg_rx=%s tx=%s rx=%s ckie_fail=%llu ibs_drop=%llu rp_drop=%llu aead_drop=%llu pulse_none=%llu noroute=%llu oth_drop=%llu bad_drop=%llu fwd_drop=%llu tap_drop=%llu gro_drop=%llu frag_drop=%llu tcp_drop=%llu utx_qdrop=%llu utx_edrop=%llu utx_xdrop=%llu urx_ovf=%llu rp_kn_drop=%llu rp_un_drop=%llu aead_un_drop=%llu aead_au_drop=%llu aead_pr_drop=%llu\n",
+  STATUS_PUT ("ctrl: adv=%llu ping=%llu pong=%llu hp=%llu\n"
+              "traffic:\n  now: tx=%s rx=%s\n  avg: tx=%s rx=%s\n"
+              "  total: tx=%s rx=%s\n"
+              "drop:\n  auth: cookie=%llu ibs=%llu\n"
+              "  crypto:\n    replay: known=%llu unknown=%llu\n"
+              "    aead: unknown=%llu admitted=%llu probe=%llu\n"
+              "  route: pulse=%llu noroute=%llu fwd=%llu\n"
+              "  frame: bad=%llu frag=%llu gro=%llu tap=%llu\n"
+              "  transport:\n    tcp=%llu\n"
+              "    udp: queue=%llu error=%llu xmit=%llu overflow=%llu\n"
+              "  other=%llu\n",
               (unsigned long long)rt->adv_tx_cnt,
               (unsigned long long)rt->ping_tx_cnt,
               (unsigned long long)rt->pong_tx_cnt,
               (unsigned long long)rt->hp_tx_cnt,
-              ctrl_now_tx_str,
-              ctrl_now_rx_str, ctrl_avg_tx_str, ctrl_avg_rx_str,
+              ctrl_now_tx_str, ctrl_now_rx_str,
+              ctrl_avg_tx_str, ctrl_avg_rx_str,
               ctrl_tx_str, ctrl_rx_str,
               (unsigned long long)rt->ckie_fail_cnt,
               (unsigned long long)rt->ibs_drop_cnt,
-              (unsigned long long)rt->rp_drop_cnt,
-              (unsigned long long)rt->aead_drop_cnt,
-              (unsigned long long)atomic_load_explicit (
-                  &g_pulse_none_cnt, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit (
-                  &g_fwd_noroute_cnt, memory_order_relaxed),
-              (unsigned long long)rt->oth_drop_cnt,
-              (unsigned long long)rt->bad_drop_cnt,
-              (unsigned long long)atomic_load_explicit (
-                  &g_fwd_drop_cnt, memory_order_relaxed),
-              (unsigned long long)atomic_load_explicit (
-                  &g_tap_drop_cnt, memory_order_relaxed),
-              (unsigned long long)gro_drop_get (),
-              (unsigned long long)frag_drop_get (),
-              (unsigned long long)tp_drop_get (),
-              (unsigned long long)udp_drops[0],
-              (unsigned long long)udp_drops[1],
-              (unsigned long long)udp_drops[2],
-              (unsigned long long)udp_drops[3],
               (unsigned long long)rt->rp_kn_drop_cnt,
               (unsigned long long)rt->rp_un_drop_cnt,
               (unsigned long long)rt->aead_un_drop_cnt,
               (unsigned long long)rt->aead_au_drop_cnt,
-              (unsigned long long)rt->aead_pr_drop_cnt);
+              (unsigned long long)rt->aead_pr_drop_cnt,
+              (unsigned long long)atomic_load_explicit (&g_pulse_none_cnt, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit (&g_fwd_noroute_cnt, memory_order_relaxed),
+              (unsigned long long)atomic_load_explicit (&g_fwd_drop_cnt, memory_order_relaxed),
+              (unsigned long long)rt->bad_drop_cnt,
+              (unsigned long long)frag_drop_get (),
+              (unsigned long long)gro_drop_get (),
+              (unsigned long long)atomic_load_explicit (&g_tap_drop_cnt, memory_order_relaxed),
+              (unsigned long long)tp_drop_get (),
+              (unsigned long long)udp_drops[0], (unsigned long long)udp_drops[1],
+              (unsigned long long)udp_drops[2], (unsigned long long)udp_drops[3],
+              (unsigned long long)rt->oth_drop_cnt);
   {
     Adm *adm = adm_glob ();
     adm_lock (adm);
-    for (uint32_t ai = 0; ai < adm->cnt; ai++)
-      {
-        AdmEnt *e = &adm->arr[ai];
-        if (e->chal_cnt == 0 && e->drop_ibs == 0 && e->drop_tok == 0
-            && e->drop_ckie == 0 && e->drop_state == 0)
-          continue;
-        char adm_mac[INET6_ADDRSTRLEN];
-        fmt_mac (adm_mac, sizeof (adm_mac), e->mac);
-        STATUS_PUT ("ctrl: adm_peer=%s sid=%llx chal=%llu drop_ibs=%llu "
-                    "drop_tok=%llu drop_ckie=%llu "
-                    "drop_state=%llu ep_sw=%llu\n",
-                    adm_mac, (unsigned long long)e->sid,
-                    (unsigned long long)e->chal_cnt,
-                    (unsigned long long)e->drop_ibs,
-                    (unsigned long long)e->drop_tok,
-                    (unsigned long long)e->drop_ckie,
-                    (unsigned long long)e->drop_state,
-                    (unsigned long long)e->ep_sw);
-      }
     if (adm->drop_oth > 0 || adm->chal_oth > 0 || adm->drop_ckie_oth > 0)
-      STATUS_PUT ("ctrl: adm_oth drop=%llu chal=%llu ckie=%llu\n",
+      STATUS_PUT ("adm-other: drop=%llu chal=%llu cookie=%llu\n",
                   (unsigned long long)adm->drop_oth,
                   (unsigned long long)adm->chal_oth,
                   (unsigned long long)adm->drop_ckie_oth);
@@ -5461,15 +5460,17 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
   }
   if (r_cnt > 0)
     {
-      STATUS_PUT ("routes:\n");
-      STATUS_PUT ("%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s\n", m_dst, "dst",
-                  m_path, "path", m_st, "state", m_mtu, "mtu", m_metric,
-                  "metric", m_rtt, "rtt", m_loss, "loss");
+      STATUS_PUT ("route:\n");
       for (int k = 0; k < r_cnt; k++)
-        STATUS_PUT ("%-*s  %-*s  %-*s  %-*s  %-*s  %-*s  %-*s\n", m_dst,
-                    rows[k].dst, m_path, rows[k].path, m_st, rows[k].st,
-                    m_mtu, rows[k].mtu, m_metric, rows[k].metric_s, m_rtt,
-                    rows[k].rtt_s, m_loss, rows[k].loss_s);
+        if (rows[k].dst[0])
+          STATUS_PUT ("  %s\n    * via %s\n        metric=%s rtt=%s mtu=%s loss=%s state=%s\n        path=%s\n",
+                      rows[k].dst, rows[k].via, rows[k].metric_s,
+                      rows[k].rtt_s, rows[k].mtu, rows[k].loss_s, rows[k].st,
+                      rows[k].path);
+        else
+          STATUS_PUT ("      via %s\n        metric=%s rtt=%s mtu=%s loss=%s state=%s\n        path=%s\n",
+                      rows[k].via, rows[k].metric_s, rows[k].rtt_s,
+                      rows[k].mtu, rows[k].loss_s, rows[k].st, rows[k].path);
     }
 #undef STATUS_PUT
   free (rows);
