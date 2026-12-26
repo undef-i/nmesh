@@ -6,7 +6,7 @@
 #include <stddef.h>
 #include <stdint.h>
 #include <sys/types.h>
-#define BATCH_MAX 256
+#define BATCH_MAX 128
 #define UDP_PND_MAX 64
 
 typedef struct
