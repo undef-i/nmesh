@@ -3935,6 +3935,7 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                                                        : NULL,
                           &key);
   int seg_i = 0;
+  size_t seg_bytes = 0;
   size_t head_len = 0;
   uint8_t *pl = NULL;
   size_t pl_len = 0;
@@ -3991,7 +3992,8 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
             }
         }
       seg_i++;
-      if (seg_i >= 16)
+      seg_bytes += seg_len + PKT_HDR_SZ;
+      if (seg_bytes >= 65507 || seg_i >= 32)
         {
           if (grp_cnt > 0
               && !tap_gso_grp_fls (udp, cry_ctx, &key, tx_path, now, grp_head,
@@ -4009,6 +4011,7 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
               return false;
             }
           seg_i = 0;
+          seg_bytes = 0;
         }
     }
   if (grp_cnt > 0
