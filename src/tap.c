@@ -1,15 +1,18 @@
 #include "tap.h"
 #include "config.h"
 #include <arpa/inet.h>
+#include <errno.h>
 #include <fcntl.h>
 #include <linux/if_addr.h>
 #include <linux/if_tun.h>
 #include <net/if.h>
+#include <poll.h>
 #include <stdio.h>
 #include <stdlib.h>
 #include <string.h>
 #include <sys/ioctl.h>
 #include <sys/socket.h>
+#include <sys/uio.h>
 #include <sys/wait.h>
 #include <unistd.h>
 #ifndef TUNSETIFF
@@ -44,6 +47,100 @@
 #define ICMP6_OPT_TLL 2
 
 static TapCaps g_tap_caps;
+
+#define TAP_TXQ_CAP 256U
+#define TAP_TXQ_BYTES_MAX (16U * 1024U * 1024U)
+
+typedef struct
+{
+  uint8_t *data;
+  size_t len;
+} TapTxEnt;
+
+static TapTxEnt g_tap_txq[TAP_TXQ_CAP];
+static uint32_t g_tap_tx_head;
+static uint32_t g_tap_tx_cnt;
+static size_t g_tap_tx_bytes;
+
+static bool
+tap_tx_enqueue (const struct iovec *iov, int iov_cnt, size_t len)
+{
+  if (g_tap_tx_cnt >= TAP_TXQ_CAP || len > TAP_TXQ_BYTES_MAX - g_tap_tx_bytes)
+    return false;
+  uint8_t *data = malloc (len);
+  if (!data)
+    return false;
+  size_t off = 0;
+  for (int i = 0; i < iov_cnt; i++)
+    {
+      memcpy (data + off, iov[i].iov_base, iov[i].iov_len);
+      off += iov[i].iov_len;
+    }
+  uint32_t idx = (g_tap_tx_head + g_tap_tx_cnt) % TAP_TXQ_CAP;
+  g_tap_txq[idx].data = data;
+  g_tap_txq[idx].len = len;
+  g_tap_tx_cnt++;
+  g_tap_tx_bytes += len;
+  return true;
+}
+
+bool
+tap_tx_pending (void)
+{
+  return g_tap_tx_cnt != 0;
+}
+
+bool
+tap_tx_flush (int fd)
+{
+  while (g_tap_tx_cnt != 0)
+    {
+      TapTxEnt *ent = &g_tap_txq[g_tap_tx_head];
+      ssize_t n = write (fd, ent->data, ent->len);
+      if (n < 0 && errno == EINTR)
+        continue;
+      if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
+        return true;
+      if (n < 0 || (size_t)n != ent->len)
+        fprintf (stderr, "tap: queued packet write failed errno=%d\n", errno);
+      free (ent->data);
+      g_tap_tx_bytes -= ent->len;
+      memset (ent, 0, sizeof (*ent));
+      g_tap_tx_head = (g_tap_tx_head + 1U) % TAP_TXQ_CAP;
+      g_tap_tx_cnt--;
+    }
+  return false;
+}
+
+bool
+tap_writev_all (int fd, const struct iovec *iov, int iov_cnt)
+{
+  if (fd < 0 || !iov || iov_cnt <= 0)
+    return false;
+
+  size_t expected = 0;
+  for (int i = 0; i < iov_cnt; i++)
+    expected += iov[i].iov_len;
+  if (expected <= 0)
+    return false;
+
+  for (;;)
+    {
+      ssize_t n = writev (fd, iov, iov_cnt);
+      if (n >= 0 && (size_t)n == expected)
+        return true;
+      if (n >= 0)
+        return false;
+      if (errno == EINTR)
+        continue;
+      if (errno != EAGAIN && errno != EWOULDBLOCK)
+        return false;
+      if (tap_tx_enqueue (iov, iov_cnt, expected))
+        return true;
+      errno = ENOBUFS;
+      return false;
+    }
+}
 
 static int
 tap_ip_run (char *const argv[], const char *what, const char *name,

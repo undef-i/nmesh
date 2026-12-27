@@ -123,6 +123,24 @@ udp_ep_upd (int epfd, int udp_fd, bool w_want, bool *w_watch)
     }
 }
 
+static void
+tap_tx_ep_upd (int epfd, int tap_fd, bool tap_inline, bool *w_watch)
+{
+  bool want = tap_tx_pending ();
+  if (!w_watch || *w_watch == want)
+    return;
+  struct epoll_event ev;
+  ev.events = want ? EPOLLOUT : 0;
+  ev.data.u64 = tap_inline ? ID_TAP : ID_TAP_TX;
+  int op = tap_inline ? EPOLL_CTL_MOD : (want ? EPOLL_CTL_ADD : EPOLL_CTL_DEL);
+  if (tap_inline)
+    ev.events |= EPOLLIN;
+  if (epoll_ctl (epfd, op, tap_fd, want || tap_inline ? &ev : NULL) == 0)
+    *w_watch = want;
+  else if (op != EPOLL_CTL_DEL)
+    perror ("main: update tap write watch failed");
+}
+
 #define TAP_FP_TTL_MS 200ULL
 
 static void tap_note_tx (int note_fd);
@@ -1791,6 +1809,7 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
   int timer_fd = -1;
   int cfg_ifd = -1;
   bool u_w_watch = false;
+  bool tap_w_watch = false;
   bool stdin_watch = false;
 
   (void)static_peers_apply (&rt, &pool, cfg.peer_arr,
@@ -2061,10 +2080,19 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
           uint64_t tok = ev_arr[i].data.u64;
           if (tok == ID_TAP)
             {
-              tp_batch_begin ();
-              on_tap (tap_fd, &udp, &cry_ctx, &rt, &cfg, sid, loop_now);
-              tp_batch_end ();
+              if ((ev_arr[i].events & EPOLLOUT) != 0)
+                tap_tx_flush (tap_fd);
+              if ((ev_arr[i].events & EPOLLIN) != 0)
+                {
+                  tp_batch_begin ();
+                  on_tap (tap_fd, &udp, &cry_ctx, &rt, &cfg, sid, loop_now);
+                  tp_batch_end ();
+                }
               udp_ep_upd (epfd, udp.fd, udp_w_want (&udp), &u_w_watch);
+            }
+          else if (tok == ID_TAP_TX)
+            {
+              tap_tx_flush (tap_fd);
             }
           else if (tok == ID_TAP_NOTE)
             {
@@ -2155,6 +2183,7 @@ loop_run (const char *cfg_path, const Cfg *cfg_in, uint64_t sid,
                 }
             }
         }
+      tap_tx_ep_upd (epfd, tap_fd, tap_inline, &tap_w_watch);
       adv_tick (&udp, &cry_ctx, &rt, &cfg, &adv, loop_now,
                 cry_ctx.auth_ibs ? adm_glob () : NULL);
       prb_kick_drn (&udp, &cry_ctx, &rt, &cfg, sid, loop_now);
@@ -2903,8 +2932,8 @@ tap_write_all (int tap_fd, const uint8_t *buf, size_t len)
 {
   if (!buf || len == 0)
     return false;
-  ssize_t n = write (tap_fd, buf, len);
-  return n == (ssize_t)len;
+  struct iovec iov = { .iov_base = (void *)buf, .iov_len = len };
+  return tap_writev_all (tap_fd, &iov, 1);
 }
 
 static bool

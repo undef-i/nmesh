@@ -18,6 +18,7 @@ _Static_assert (FRAG_OFF_MASK * FRAG_OFF_UNIT >= TAP_F_MAX,
 #define ID_STD 4
 #define ID_CFG 5
 #define ID_TAP_NOTE 6
+#define ID_TAP_TX 7
 #define TICK_INTV 1
 #define UPD_TK 30
 extern uint32_t g_frag_mid;

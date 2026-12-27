@@ -191,11 +191,16 @@ gro_ent_fls (int tap_fd, int slot)
   if (gro->zc)
     {
       size_t hdr_len = (size_t)gro->mac_hl + gro->ip_hl + gro->l4_hl;
-      iov[1].iov_base = gro->hdr;
-      iov[1].iov_len = hdr_len;
+      memcpy (gro->buf, gro->hdr, hdr_len);
+      size_t off = hdr_len;
       for (uint32_t i = 0; i < gro->seg_cnt; i++)
-        iov[2 + i] = gro->iov[i];
-      iov_cnt = 2 + (int)gro->seg_cnt;
+        {
+          memcpy (gro->buf + off, gro->iov[i].iov_base, gro->iov[i].iov_len);
+          off += gro->iov[i].iov_len;
+        }
+      iov[1].iov_base = gro->buf;
+      iov[1].iov_len = gro->len;
+      iov_cnt = 2;
     }
   else
     {
@@ -203,7 +208,7 @@ gro_ent_fls (int tap_fd, int slot)
       iov[1].iov_len = gro->len;
       iov_cnt = 2;
     }
-  if (writev (tap_fd, iov, iov_cnt) < 0)
+  if (!tap_writev_all (tap_fd, iov, iov_cnt))
     {
       atomic_fetch_add_explicit (&g_gro_drop_cnt, 1, memory_order_relaxed);
       fprintf (stderr, "gro: gso write failed errno=%d\n", errno);
@@ -466,7 +471,8 @@ gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len, bool zc)
 
 bypass:
   gro_fls_all (tap_fd);
-  if (write (tap_fd, vnet_frm, vnet_len) < 0)
+  struct iovec iov = { .iov_base = (void *)vnet_frm, .iov_len = vnet_len };
+  if (!tap_writev_all (tap_fd, &iov, 1))
     {
       static uint64_t last_log_ts;
       uint64_t now = sys_ts ();
