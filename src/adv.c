@@ -254,6 +254,8 @@ ses_apply_pend (AdvSes *ses)
       else
         (void)sent_put (ses, e);
     }
+  free (ses->pend);
+  ses->pend = NULL;
   ses->pend_cnt = 0;
 }
 
@@ -396,10 +398,14 @@ adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
       uint16_t known = (re->mtu_lkg > 0) ? re->mtu_lkg : RT_MTU_MIN;
       uint32_t budget
           = (known > TNL_OH_MAX) ? (uint32_t)(known - TNL_OH_MAX) : 1U;
-      size_t used = 6;
-      uint32_t ch_cap = set_cnt + ses->sent_cnt;
-      AdvEnt *ch = malloc ((size_t)(ch_cap ? ch_cap : 1)
-                           * sizeof (AdvEnt));
+      size_t used = sizeof (uint32_t) + sizeof (uint16_t);
+      size_t ch_cap = (size_t)set_cnt + ses->sent_cnt;
+      size_t max_changes = 1;
+      if (budget > used)
+        max_changes += (budget - used - 1U) / (ADV_CORE_SZ + 1U);
+      if (ch_cap > max_changes)
+        ch_cap = max_changes;
+      AdvEnt *ch = malloc ((ch_cap ? ch_cap : 1) * sizeof (*ch));
       uint32_t ch_cnt = 0;
       bool more = false;
       if (ch)
@@ -625,7 +631,7 @@ self_ep_exp_ok (const Re *re, const uint8_t our_mac[6])
     return false;
   if (memcmp (re->mac, our_mac, 6) != 0)
     return true;
-  return re->rx_ts != 0;
+  return true;
 }
 
 static bool
@@ -789,9 +795,8 @@ adv_set_bld (Rt *rt, const uint8_t our_mac[6], bool self_dir_ok,
               && re->ep_port == dec.dir.port)
             is_sel = true;
           if (dec.type == RT_REL && re->r2d > 0
-              && memcmp (re->ep_ip, dec.rel.relay_ip, 16) == 0
-              && re->ep_port == dec.rel.relay_port
-              && memcmp (re->nhop_mac, dec.rel.relay_mac, 6) == 0)
+              && memcmp (re->nhop_mac, dec.rel.relay_mac, 6) == 0
+              && rt_rel_is_sel (rt, re))
             is_sel = true;
           if (!is_sel && re->r2d != 0)
             continue;
@@ -971,7 +976,7 @@ adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
       bool import_dir_hint
           = allow_dir_hint && !eff_no_dir && has_dir_hint
             && has_udp_hint && ent.ep_port != 0
-            && (!is_s_owner || is_s_self);
+            ;
       if (import_dir_hint)
         {
           if (bogon_ip_match (ent.ep_ip))

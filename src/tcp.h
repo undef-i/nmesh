@@ -117,7 +117,6 @@ typedef struct
   uint32_t sndbuf_bytes;
   bool tx_qd;
   bool tx_bp;
-  bool tx_defer;
 } TpConn;
 
 typedef struct
@@ -138,6 +137,7 @@ typedef struct
   uint32_t flow_cap;
   uint32_t tx_qd_cnt;
   uint32_t tx_bp_cnt;
+  uint64_t tx_defer[(TP_CONN_MAX + 63U) / 64U];
   uint8_t *cb_buf;
   uint32_t cb_cap;
 } TpRt;

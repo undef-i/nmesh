@@ -646,10 +646,6 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
             }
           continue;
         }
-      uint8_t src_mac[6] = { 0 };
-      bool has_src_mac
-          = rt && rt_ep_peer_mac (rt, pkt_arr[i].src_ip, pkt_arr[i].src_port,
-                                  src_mac);
       res_arr[i].used_psk = false;
       memset (res_arr[i].peer_mac, 0, 6);
       res_arr[i].has_peer_mac = false;
@@ -672,6 +668,9 @@ udp_dec_run (Cry *cry_ctx, const Rt *rt, UdpRxPkt pkt_arr[], UdpDecRes res_arr[]
         }
       else
         {
+          uint8_t src_mac[6];
+          bool has_src_mac = rt_ep_peer_mac (rt, pkt_arr[i].src_ip,
+                                             pkt_arr[i].src_port, src_mac);
           res_arr[i].dec_res
               = pkt_dec_from (cry_ctx, has_src_mac ? src_mac : NULL,
                               pkt_arr[i].data, pkt_arr[i].data_len, NULL, 0,
@@ -1153,9 +1152,7 @@ rt_rel_rem_loss (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel,
         continue;
       if (memcmp (re->mac, dst_mac, 6) != 0)
         continue;
-      if (memcmp (re->ep_ip, sel->rel.relay_ip, 16) != 0)
-        continue;
-      if (re->ep_port != sel->rel.relay_port)
+      if (memcmp (re->nhop_mac, sel->rel.relay_mac, 6) != 0)
         continue;
       if (re->adv_loss > 100)
         continue;
@@ -1200,6 +1197,8 @@ rt_show_loss (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel,
           const Re *re = &rt->re_arr[i];
           if (re->state != RT_ACT || re->r2d != 0)
             continue;
+          if (memcmp (re->mac, sel->rel.relay_mac, 6) != 0)
+            continue;
           if (memcmp (re->ep_ip, sel->rel.relay_ip, 16) != 0
               || re->ep_port != sel->rel.relay_port)
             continue;
@@ -1231,9 +1230,7 @@ rt_rel_rem_rtt (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel)
         continue;
       if (memcmp (re->mac, dst_mac, 6) != 0)
         continue;
-      if (memcmp (re->ep_ip, sel->rel.relay_ip, 16) != 0)
-        continue;
-      if (re->ep_port != sel->rel.relay_port)
+      if (memcmp (re->nhop_mac, sel->rel.relay_mac, 6) != 0)
         continue;
       int32_t m_adv = re->rt_m;
       if (m_adv == RT_F_INF)
@@ -1284,7 +1281,7 @@ rt_show_rtt (const Rt *rt, const uint8_t dst_mac[6], const RtDec *sel,
   if (sel->type == RT_REL)
     {
       int32_t m_rd = rt_rel_rem_rtt (rt, dst_mac, sel);
-      int32_t m_lr = rt_loc_rtt (rt, NULL, sel->rel.relay_ip,
+      int32_t m_lr = rt_loc_rtt (rt, sel->rel.relay_mac, sel->rel.relay_ip,
                                  sel->rel.relay_port, use_tcp);
       if (m_rd == RT_F_INF || m_lr == RT_F_INF)
         return RT_F_INF;
@@ -1333,6 +1330,22 @@ status_map_cmp (const void *a, const void *b)
   return memcmp (ma->mac, mb->mac, 6);
 }
 
+static int
+status_ep_cmp (const void *a, const void *b)
+{
+  const Re *ra = *(const Re *const *)a;
+  const Re *rb = *(const Re *const *)b;
+  int cmp = memcmp (ra->mac, rb->mac, 6);
+  if (cmp != 0)
+    return cmp;
+  cmp = memcmp (ra->ep_ip, rb->ep_ip, 16);
+  if (cmp != 0)
+    return cmp;
+  if (ra->ep_port != rb->ep_port)
+    return (ra->ep_port < rb->ep_port) ? -1 : 1;
+  return 0;
+}
+
 static void
 fmt_ep (char *buf, size_t cap, const uint8_t ip[16], uint16_t port)
 {
@@ -1362,8 +1375,20 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
 {
   char dst_str[INET6_ADDRSTRLEN];
   fmt_mac (dst_str, sizeof (dst_str), dst);
+  const uint8_t *tx_ip = p->ep_ip;
+  uint16_t tx_port = p->ep_port;
+  Re nh;
+  bool ep_ok = (p->r2d == 0) || rt_dir_fnd (rt, p->nhop_mac, &nh);
+  if (p->r2d != 0 && ep_ok)
+    {
+      tx_ip = nh.ep_ip;
+      tx_port = nh.ep_port;
+    }
   char ep_str[64];
-  fmt_ep (ep_str, sizeof (ep_str), p->ep_ip, p->ep_port);
+  if (ep_ok)
+    fmt_ep (ep_str, sizeof (ep_str), tx_ip, tx_port);
+  else
+    snprintf (ep_str, sizeof (ep_str), "-");
   if (p->r2d == 0)
     {
       snprintf (row->path, sizeof (row->path), "%s", dst_str);
@@ -1407,12 +1432,17 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
     }
   else
     {
-      dec.type = RT_REL;
-      memcpy (dec.rel.relay_ip, p->ep_ip, 16);
-      dec.rel.relay_port = p->ep_port;
-      memcpy (dec.rel.relay_mac, p->nhop_mac, 6);
+      if (ep_ok)
+        {
+          dec.type = RT_REL;
+          memcpy (dec.rel.relay_ip, tx_ip, 16);
+          dec.rel.relay_port = tx_port;
+          memcpy (dec.rel.relay_mac, p->nhop_mac, 6);
+        }
+      else
+        dec.type = RT_NONE;
     }
-  bool use_tcp = tap_tx_use_tcp (rt, cfg, p->ep_ip, p->ep_port);
+  bool use_tcp = ep_ok && tap_tx_use_tcp (rt, cfg, tx_ip, tx_port);
   row->metric = rt_pth_metric (rt, p);
   if (row->metric == RT_F_INF)
     strcpy (row->metric_s, "-");
@@ -1435,7 +1465,7 @@ status_row_fill (RRow *row, Rt *rt, const Cfg *cfg, const uint8_t dst[6],
       row->loss = -1;
       strcpy (row->loss_s, "-");
     }
-  if (use_tcp)
+  if (use_tcp || !ep_ok)
     strcpy (row->mtu, "-");
   else
     snprintf (row->mtu, sizeof (row->mtu), "%u", rt_mtu (rt, &dec));
@@ -1546,6 +1576,8 @@ rt_loc_add (Rt *rt, const uint8_t our_mac[6], uint16_t port, uint8_t tp_mask,
       if (!is_ok)
         continue;
       if (!is_underlay_ip (ip))
+        continue;
+      if (!is_ip_v4m (ip) && IS_LLA_VAL (ip))
         continue;
       Re s_re;
       memset (&s_re, 0, sizeof (s_re));
@@ -5119,22 +5151,6 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
       if (z_re->r2d != 0 || memcmp (z_re->mac, z_mac, 6) != 0
           || z_re->state == RT_DED)
         continue;
-      bool is_mapped = false;
-      for (uint32_t map_idx = 0; map_idx < rt->cnt; map_idx++)
-        {
-          Re *m_re = &rt->re_arr[map_idx];
-          if (m_re->r2d != 0 || memcmp (m_re->mac, z_mac, 6) == 0
-              || m_re->state == RT_DED)
-            continue;
-          if (memcmp (m_re->ep_ip, z_re->ep_ip, 16) == 0
-              && m_re->ep_port == z_re->ep_port)
-            {
-              is_mapped = true;
-              break;
-            }
-        }
-      if (is_mapped)
-        continue;
       bool is_dup = false;
       for (int um_idx = 0; um_idx < um_cnt; um_idx++)
         {
@@ -5167,38 +5183,25 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
     for (uint32_t li = 0; li < rt->cnt; li++)
       {
         const Re *re = &rt->re_arr[li];
-        if (re->r2d != 0 || re->state != RT_ACT || mac_is_z (re->mac)
+        if (re->r2d != 0 || re->state == RT_DED || mac_is_z (re->mac)
             || memcmp (re->mac, cfg->mac, 6) == 0)
           continue;
-        int dup = -1;
-        for (int k = 0; k < l_cnt; k++)
-          {
-            if (memcmp (lre[k]->ep_ip, re->ep_ip, 16) == 0
-                && lre[k]->ep_port == re->ep_port)
-              {
-                dup = k;
-                break;
-              }
-          }
-        if (dup >= 0)
-          {
-            if (lre[dup]->state != RT_ACT && re->state == RT_ACT)
-              lre[dup] = re;
-            continue;
-          }
         lre[l_cnt++] = re;
       }
+    if (l_cnt > 1)
+      qsort (lre, (size_t)l_cnt, sizeof (*lre), status_ep_cmp);
     if (l_cnt > 0)
       {
         typedef struct
         {
           char peer[INET6_ADDRSTRLEN];
           char ep[64];
-          char st[10];
+          char st[24];
           char adm[160];
           char mtu[40];
           char rtt[16];
           char loss[16];
+          bool sel;
         } LRow;
         LRow *lrows = calloc ((size_t)l_cnt, sizeof (*lrows));
         if (!lrows)
@@ -5219,9 +5222,12 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
             LRow *lr = &lrows[k];
             fmt_mac (lr->peer, sizeof (lr->peer), re->mac);
             fmt_ep (lr->ep, sizeof (lr->ep), re->ep_ip, re->ep_port);
-            strcpy (lr->st, re->state == RT_ACT   ? "active"
-                            : re->state == RT_PND ? "pending"
-                                                  : "via");
+            lr->sel = rt_dir_is_sel (rt, re);
+            snprintf (lr->st, sizeof (lr->st), "%s%s",
+                      re->state == RT_ACT   ? "active"
+                      : re->state == RT_PND ? "pending"
+                                            : "via",
+                      "");
             {
               AdmSt ast = ADM_UNKNOWN;
               {
@@ -5232,7 +5238,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
                   {
                     ast = ae->st;
                     snprintf (lr->adm, sizeof (lr->adm),
-                              "adm=%s\n    sid=%llx chal=%llu\n    drop: ibs=%llu token=%llu cookie=%llu state=%llu ep-switch=%llu",
+                              "adm=%s\n        sid=%llx chal=%llu\n        drop: ibs=%llu token=%llu cookie=%llu state=%llu ep-switch=%llu",
                               adm_st_name (ast),
                               (unsigned long long)ae->sid,
                               (unsigned long long)ae->chal_cnt,
@@ -5280,9 +5286,14 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
           }
         STATUS_PUT ("peer:\n");
         for (int k = 0; k < l_cnt; k++)
-          STATUS_PUT ("  %s\n    ep=%s state=%s %s\n    mtu=%s rtt=%s loss=%s\n",
-                      lrows[k].peer, lrows[k].ep, lrows[k].st, lrows[k].adm,
-                      lrows[k].mtu, lrows[k].rtt, lrows[k].loss);
+          {
+            if (k == 0 || strcmp (lrows[k].peer, lrows[k - 1].peer) != 0)
+              STATUS_PUT ("  %s\n", lrows[k].peer);
+            STATUS_PUT ("    %svia %s\n        state=%s %s\n        mtu=%s rtt=%s loss=%s\n",
+                        lrows[k].sel ? "* " : "  ",
+                        lrows[k].ep, lrows[k].st, lrows[k].adm,
+                        lrows[k].mtu, lrows[k].rtt, lrows[k].loss);
+          }
         free (lrows);
       }
     free (lre);
@@ -5340,7 +5351,7 @@ status_emit_core (int fd, char *buf, size_t cap, Rt *rt, const Cfg *cfg,
       int cand_start = r_cnt;
       for (Pth *p = map->paths; p; p = p->next)
         {
-          if (p == sel || p->state == RT_DED)
+          if (p == sel || p->state == RT_DED || p->r2d == 0)
             continue;
           RRow *row = &rows[r_cnt++];
           if (r_cnt - 1 == dst_start)

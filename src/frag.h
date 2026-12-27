@@ -21,7 +21,7 @@ typedef struct
 typedef struct
 {
   uint8_t *buf;
-  uint8_t *rx_bmp;
+  uint64_t *rx_bmp;
 } FBktData;
 
 uint8_t *frag_asm (const uint8_t src_mac[6], uint32_t msg_id, uint16_t off,

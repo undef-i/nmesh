@@ -10,8 +10,10 @@
 #define RTO_INIT 1000U
 #define RT_M_INF 0xFFFFU
 #define RT_F_INF INT32_MAX
-#define TNL_OH_MAX (40U + 8U + PKT_HDR_SZ)
-#define RT_MTU_MIN (TNL_OH_MAX + sizeof (FragHdr) + FRAG_OFF_UNIT)
+#define RT_MTU_MIN_V4 CFG_PHYS_MTU_MIN_V4
+#define RT_MTU_MIN_V6 CFG_PHYS_MTU_MIN_V6
+#define TNL_OH_MAX (RT_MTU_MIN_V6 - sizeof (FragHdr) - FRAG_OFF_UNIT)
+#define RT_MTU_MIN CFG_PHYS_MTU_MIN
 #define RT_MTU_MAX 65535U
 #define RT_PRB_BST 5U
 #define RT_PRB_MAX 3U
@@ -278,6 +280,7 @@ int rt_cpy (Rt *dst, const Rt *src);
 void rt_upd (Rt *t, const Re *re, uint64_t sys_ts);
 bool rt_dir_fnd (Rt *t, const uint8_t dst_mac[6], Re *out);
 bool rt_dir_is_sel (Rt *t, const Re *re);
+bool rt_rel_is_sel (Rt *t, const Re *re);
 bool rt_loss_pct_get (const Re *re, uint32_t *out_pct);
 void rt_prb_tx_note (Re *re, uint64_t sys_ts);
 bool rt_ka_due (const Re *re, uint64_t sys_ts);

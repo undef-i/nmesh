@@ -67,7 +67,6 @@ static void tp_flush_deferred (void);
 static bool tp_owner_thread (void);
 static bool tp_send_hello (TpConn *conn);
 
-#define TP_TXQ_BATCH_FRAMES 16U
 #define TP_PING_KX_PL_SZ (PING_PL_SZ + TP_KX_PUB_SZ + CRY_KX_PUB_SZ)
 #define TP_PONG_KX_PL_SZ (PONG_PL_SZ + TP_KX_PUB_SZ + CRY_KX_PUB_SZ)
 
@@ -793,16 +792,6 @@ tp_conn_txq_stop_bytes (const TpConn *conn)
   return (stop >= TP_TXQ_FRAME_BYTES) ? stop : TP_TXQ_FRAME_BYTES;
 }
 
-static uint32_t
-tp_conn_txq_batch_bytes (const TpConn *conn)
-{
-  uint32_t batch = TP_TXQ_FRAME_BYTES * TP_TXQ_BATCH_FRAMES;
-  uint32_t stop = tp_conn_txq_stop_bytes (conn);
-  if (batch > stop)
-    batch = stop;
-  return batch >= TP_TXQ_FRAME_BYTES ? batch : TP_TXQ_FRAME_BYTES;
-}
-
 static void
 tp_conn_sock_sync (TpConn *conn)
 {
@@ -1388,6 +1377,12 @@ tp_conn_fd_unbind (TpRt *tp, const TpConn *conn)
 }
 
 static void
+tp_defer_clear (TpRt *tp, uint32_t slot)
+{
+  tp->tx_defer[slot / 64U] &= ~(UINT64_C (1) << (slot % 64U));
+}
+
+static void
 tp_conn_close (TpRt *tp, int epfd, TpConn *conn)
 {
   if (!tp || !conn)
@@ -1400,9 +1395,11 @@ tp_conn_close (TpRt *tp, int epfd, TpConn *conn)
   tp_conn_fd_unbind (tp, conn);
   conn->fd = -1;
   if (idx != TP_IDX_INV)
-    tp_flow_idx_forget_conn (tp, idx);
-  if (idx != TP_IDX_INV)
-    tp->conn_arr[idx] = NULL;
+    {
+      tp_defer_clear (tp, idx);
+      tp_flow_idx_forget_conn (tp, idx);
+      tp->conn_arr[idx] = NULL;
+    }
   tp_send_cache_reset (tp);
   if (fd >= 0)
     {
@@ -1782,7 +1779,7 @@ tp_conn_flush (TpRt *tp, int epfd, TpConn *conn)
 {
   if (!tp || !conn || conn->fd < 0 || conn->st != TP_ST_ESTABLISHED)
     return false;
-  conn->tx_defer = false;
+  tp_defer_clear (tp, conn->slot_idx);
   for (;;)
     {
       TpTxRing *ring = conn->tx_hi.len > 0 ? &conn->tx_hi : &conn->tx_lo;
@@ -1863,17 +1860,11 @@ tp_conn_tx_frame_ex (TpRt *tp, int epfd, TpConn *conn, const uint8_t *data,
   tp_ev_upd (epfd, conn);
   if (!hi && !conn->auth)
     return true;
-  if (!hi)
+  if (!hi && tp_owner_thread () && g_tp_batch_depth != 0)
     {
-      if (g_tp_batch_depth != 0)
-        {
-          conn->tx_defer = true;
-          if (conn->tx_q_bytes < tp_conn_txq_batch_bytes (conn))
-            return true;
-          conn->tx_defer = false;
-          return tp_conn_flush (tp, epfd, conn);
-        }
-      return tp_conn_flush (tp, epfd, conn);
+      uint32_t slot = conn->slot_idx;
+      tp->tx_defer[slot / 64U] |= UINT64_C (1) << (slot % 64U);
+      return true;
     }
   return tp_conn_flush (tp, epfd, conn);
 }
@@ -2349,15 +2340,17 @@ tp_flush_deferred (void)
   if (!g_tp_rt || g_tp_epfd < 0)
     return;
   tp_lock (g_tp_rt);
-  for (uint32_t i = 0; i < g_tp_rt->conn_cap; i++)
+  for (uint32_t base = 0; base < g_tp_rt->conn_cap; base += 64U)
     {
-      TpConn *conn = g_tp_rt->conn_arr[i];
-      if (!conn || conn->fd < 0 || conn->st != TP_ST_ESTABLISHED)
-        continue;
-      if (!conn->tx_defer)
-        continue;
-      if (!tp_conn_flush (g_tp_rt, g_tp_epfd, conn))
-        tp_conn_close (g_tp_rt, g_tp_epfd, conn);
+      uint64_t pending = g_tp_rt->tx_defer[base / 64U];
+      while (pending)
+        {
+          uint32_t slot = base + (uint32_t)__builtin_ctzll (pending);
+          pending &= pending - 1U;
+          TpConn *conn = g_tp_rt->conn_arr[slot];
+          if (!tp_conn_flush (g_tp_rt, g_tp_epfd, conn))
+            tp_conn_close (g_tp_rt, g_tp_epfd, conn);
+        }
     }
   tp_unlock (g_tp_rt);
 }

@@ -2,13 +2,25 @@
 #include <stdbool.h>
 #include <stddef.h>
 #include <stdint.h>
+#include <netinet/ip.h>
+#include <netinet/ip6.h>
+#include <netinet/udp.h>
 #include "packet.h"
 
 #define PEER_CAP_INIT 64
 #define TP_PREF_CAP_INIT 4U
 #define BOGON_RULE_CAP_INIT 16U
-#define CFG_MTU_MIN 128U
+#define CFG_MTU_MIN 68U
 #define CFG_MTU_MAX (FRAG_DATA_MAX - 10U - 14U)
+#define CFG_PHYS_MTU_MIN_V4                                               \
+  ((uint32_t)sizeof (struct iphdr) + (uint32_t)sizeof (struct udphdr)      \
+   + (uint32_t)PKT_HDR_SZ + (uint32_t)sizeof (FragHdr) + FRAG_OFF_UNIT)
+#define CFG_PHYS_MTU_MIN_V6                                               \
+  ((uint32_t)sizeof (struct ip6_hdr) + (uint32_t)sizeof (struct udphdr)   \
+   + (uint32_t)PKT_HDR_SZ + (uint32_t)sizeof (FragHdr) + FRAG_OFF_UNIT)
+#define CFG_PHYS_MTU_MIN                                                   \
+  ((CFG_PHYS_MTU_MIN_V4 < CFG_PHYS_MTU_MIN_V6) ? CFG_PHYS_MTU_MIN_V4      \
+                                               : CFG_PHYS_MTU_MIN_V6)
 
 typedef enum
 {

@@ -29,6 +29,35 @@ rt_direct_ep_ip_ok (const uint8_t ip[16])
   return true;
 }
 
+static uint16_t
+rt_mtu_floor_ip (const uint8_t ip[16])
+{
+  if (!ip)
+    return RT_MTU_MIN;
+  return (uint16_t)(is_ip_v4m (ip) ? RT_MTU_MIN_V4 : RT_MTU_MIN_V6);
+}
+
+static uint16_t
+rt_mtu_ub_ip (const Rt *t, const uint8_t ip[16])
+{
+  uint16_t floor = rt_mtu_floor_ip (ip);
+  uint32_t upper = RT_MTU_MAX;
+  if (t && t->mtu_ub >= floor && t->mtu_ub < upper)
+    upper = t->mtu_ub;
+  uint32_t impl_ub = 48U + (uint32_t)UDP_PL_MAX;
+  if (impl_ub < upper)
+    upper = impl_ub;
+  if (upper < floor)
+    upper = floor;
+  return (uint16_t)upper;
+}
+
+static uint16_t
+rt_mtu_floor_re (const Re *re)
+{
+  return rt_mtu_floor_ip (re ? re->ep_ip : NULL);
+}
+
 uint16_t
 rt_mtu_ub (const Rt *t)
 {
@@ -52,7 +81,9 @@ rt_ptb_path_mtu_min (const uint8_t ip[16])
 {
   uint32_t oip_oh = is_ip_v4m (ip) ? 20U : 40U;
   uint32_t proto_min = is_ip_v4m (ip) ? 68U : 1280U;
-  uint32_t tunnel_min = oip_oh + 8U + (uint32_t)PKT_HDR_SZ + RT_MTU_MIN;
+  uint32_t tunnel_min = oip_oh + 8U + (uint32_t)PKT_HDR_SZ
+                           + (uint32_t)sizeof (FragHdr) + FRAG_OFF_UNIT
+                           + (uint32_t)rt_mtu_floor_ip (ip);
   uint32_t min = (proto_min > tunnel_min) ? proto_min : tunnel_min;
   return (min > UINT16_MAX) ? UINT16_MAX : (uint16_t)min;
 }
@@ -60,12 +91,13 @@ rt_ptb_path_mtu_min (const uint8_t ip[16])
 static uint16_t
 re_mtu_ub (const Rt *t, const Re *re)
 {
-  uint16_t upper = rt_mtu_ub (t);
+  uint16_t floor = rt_mtu_floor_re (re);
+  uint16_t upper = rt_mtu_ub_ip (t, re ? re->ep_ip : NULL);
   if (t && re && re->r2d == 0 && memcmp (re->ep_ip, (const uint8_t[16]){0}, 16) != 0
       && re->ep_port != 0)
     {
       uint16_t ep_mtu = udp_ep_mtu_get (re->ep_ip);
-      if (ep_mtu >= RT_MTU_MIN && ep_mtu < upper)
+      if (ep_mtu >= floor && ep_mtu < upper)
         upper = ep_mtu;
     }
   return upper;
@@ -74,8 +106,9 @@ re_mtu_ub (const Rt *t, const Re *re)
 static uint16_t
 re_mtu_base (const Rt *t, const Re *re)
 {
-  uint16_t base = RT_MTU_MIN;
-  if (t && t->mtu_base >= RT_MTU_MIN)
+  uint16_t floor = rt_mtu_floor_re (re);
+  uint16_t base = floor;
+  if (t && t->mtu_base >= floor)
     base = t->mtu_base;
   uint16_t upper = re_mtu_ub (t, re);
   if (base > upper)
@@ -91,7 +124,7 @@ re_mtu_fix (const Rt *t, const Re *re)
     return fixed;
   if (re->mtu_lkg > 0 && re->mtu_lkg < fixed)
     fixed = re->mtu_lkg;
-  if (re->mtu_ukb >= RT_MTU_MIN && re->mtu_ukb < fixed)
+  if (re->mtu_ukb >= rt_mtu_floor_re (re) && re->mtu_ukb < fixed)
     fixed = re->mtu_ukb;
   if (re->mtu_lkg == 0)
     {
@@ -107,7 +140,7 @@ re_mtu_cur (const Rt *t, const Re *re)
 {
   (void)t;
   if (!re || re->mtu_lkg == 0)
-    return RT_MTU_MIN;
+    return rt_mtu_floor_re (re);
   return re->mtu_lkg;
 }
 
@@ -159,7 +192,8 @@ re_mtu_sync (Rt *t, Re *re)
       re->hld_ts = 0;
       return;
     }
-  uint16_t floor = (re->r2d == 0) ? re_mtu_base (t, re) : RT_MTU_MIN;
+  uint16_t floor = (re->r2d == 0) ? re_mtu_base (t, re)
+                                      : rt_mtu_floor_re (re);
   if (re->mtu_lkg < floor)
     re->mtu_lkg = floor;
   if (re->mtu_lkg > upper)
@@ -852,6 +886,15 @@ pth_is_re (const Pth *pth, const Re *re)
          && pth->ep_port == re->ep_port && pth->r2d == re->r2d;
 }
 
+static bool
+pth_rel_is_re (const Pth *pth, const Re *re)
+{
+  return pth && re && pth->r2d != 0 && re->r2d != 0
+         && memcmp (pth->ep_ip, re->ep_ip, 16) == 0
+         && pth->ep_port == re->ep_port
+         && memcmp (pth->nhop_mac, re->nhop_mac, 6) == 0;
+}
+
 bool
 rt_dir_is_sel (Rt *t, const Re *re)
 {
@@ -865,6 +908,19 @@ rt_dir_is_sel (Rt *t, const Re *re)
   if (!rtm || !rtm->sel_dir_pth)
     return false;
   return pth_is_re (rtm->sel_dir_pth, re);
+}
+
+bool
+rt_rel_is_sel (Rt *t, const Re *re)
+{
+  if (!t || !re || re->r2d == 0 || mac_is_z (re->mac))
+    return false;
+  rt_map_ens (t);
+  RtMap *rtm = NULL;
+  HASH_FIND (hh, t->map, re->mac, 6, rtm);
+  if (!rtm || !rtm->sel_rel_pth)
+    return false;
+  return pth_rel_is_re (rtm->sel_rel_pth, re);
 }
 
 RtMap *
@@ -1356,11 +1412,11 @@ rt_upd (Rt *t, const Re *re, uint64_t sys_ts)
       if (is_dir_obs)
         {
           ne.mtu_lkg = re_mtu_base (t, &ne);
-          ne.mtu_ukb = rt_mtu_ub (t);
+          ne.mtu_ukb = re_mtu_ub (t, &ne);
         }
       else if (ne.mtu_ukb == 0)
         ne.mtu_ukb = (!t->mtu_probe && ne.r2d == 0) ? ne.mtu_lkg
-                                                    : rt_mtu_ub (t);
+                                                    : re_mtu_ub (t, &ne);
       ne.prb_i_ts = 0;
       ne.mtu_st = MTU_ST_B;
       re_mtu_sync (t, &ne);
@@ -1616,11 +1672,13 @@ rt_ep_upd (Rt *t, const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
       ne.ep_port = port;
       ne.r2d = 0;
       ne.tp_mask = tp_mask;
-      ne.state = rt_dir_has_other_ep (t, mac, ip, port) ? RT_PND
-                                                         : RT_ACT;
+      ne.state = is_zero_mac
+                   ? RT_PND
+                   : (rt_dir_has_other_ep (t, mac, ip, port) ? RT_PND
+                                                              : RT_ACT);
       ne.pnd_ts = sys_ts;
-      ne.pong_ts = sys_ts;
-      ne.rx_ts = sys_ts;
+      ne.pong_ts = is_zero_mac ? 0 : sys_ts;
+      ne.rx_ts = is_zero_mac ? 0 : sys_ts;
       ne.unp_ts = sys_ts;
       ne.rto = RTO_INIT;
       ne.sm_m = 0;
@@ -1628,7 +1686,7 @@ rt_ep_upd (Rt *t, const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
       ne.adv_m = ne.rt_m;
       ne.adv_loss = 0;
       ne.mtu_lkg = re_mtu_base (t, &ne);
-      ne.mtu_ukb = rt_mtu_ub (t);
+      ne.mtu_ukb = re_mtu_ub (t, &ne);
       ne.mtu_st = MTU_ST_B;
       ne.prb_i_ts = 0;
       re_mtu_sync (t, &ne);
@@ -1808,9 +1866,15 @@ rt_sel (Rt *t, const uint8_t dst_mac[6], bool is_p2p)
       dec.dir.port = pick->ep_port;
       return dec;
     }
+  Re nh;
+  if (!rt_dir_fnd (t, pick->nhop_mac, &nh))
+    {
+      dec.type = RT_VP;
+      return dec;
+    }
   dec.type = RT_REL;
-  memcpy (dec.rel.relay_ip, pick->ep_ip, 16);
-  dec.rel.relay_port = pick->ep_port;
+  memcpy (dec.rel.relay_ip, nh.ep_ip, 16);
+  dec.rel.relay_port = nh.ep_port;
   memcpy (dec.rel.relay_mac, pick->nhop_mac, 6);
   return dec;
 }
@@ -1839,7 +1903,7 @@ rt_dir_match (const Rt *t, const RtDec *sel)
 static uint16_t
 rt_dir_peer_rev_cap (const Re *re)
 {
-  if (!re || re->peer_rev_mtu < RT_MTU_MIN)
+  if (!re || re->peer_rev_mtu < rt_mtu_floor_re (re))
     return 0;
   return re->peer_rev_mtu;
 }
@@ -1870,40 +1934,30 @@ rt_mtu (const Rt *t, const RtDec *sel)
       const Re *match = rt_dir_match (t, sel);
       if (match)
         return rt_dir_mtu_get (t, match);
-      return RT_MTU_MIN;
+      return rt_mtu_floor_ip (sel->dir.ip);
     }
   if (sel->type == RT_REL)
     {
       uint16_t l2r_mtu = 0;
       uint16_t r2d_mtu = 0;
+      Re nh;
+      if (!mac_is_z (sel->rel.relay_mac)
+          && rt_dir_fnd ((Rt *)t, sel->rel.relay_mac, &nh))
+        l2r_mtu = rt_dir_mtu_get (t, &nh);
       for (uint32_t i = 0; i < t->cnt; i++)
         {
           const Re *re = &t->re_arr[i];
-          if (re->state != RT_ACT)
+          if (re->state != RT_ACT || re->r2d == 0)
             continue;
-          if (memcmp (re->ep_ip, sel->rel.relay_ip, 16) != 0)
-            continue;
-          if (re->ep_port != sel->rel.relay_port)
+          if (!mac_is_z (sel->rel.relay_mac)
+              && memcmp (re->nhop_mac, sel->rel.relay_mac, 6) != 0)
             continue;
           uint16_t mtu = rt_dir_mtu_get (t, re);
-          if (re->r2d == 0)
-            {
-              if (l2r_mtu == 0 || mtu < l2r_mtu)
-                l2r_mtu = mtu;
-            }
-          else
-            {
-              if (!mac_is_z (sel->rel.relay_mac)
-                  && memcmp (re->nhop_mac, sel->rel.relay_mac, 6) != 0)
-                {
-                  continue;
-                }
-              if (r2d_mtu == 0 || mtu < r2d_mtu)
-                r2d_mtu = mtu;
-            }
+          if (r2d_mtu == 0 || mtu < r2d_mtu)
+            r2d_mtu = mtu;
         }
       if (l2r_mtu == 0 && r2d_mtu == 0)
-        return RT_MTU_MIN;
+        return rt_mtu_floor_ip (sel->rel.relay_ip);
       if (l2r_mtu == 0)
         return r2d_mtu;
       if (r2d_mtu == 0)
@@ -1920,8 +1974,6 @@ rt_peer_rev_mtu_set (Rt *t, const uint8_t peer_mac[6], uint16_t peer_rev_mtu)
     return;
   if (memcmp (peer_mac, t->our_mac, 6) == 0)
     return;
-  if (peer_rev_mtu > rt_mtu_ub (t))
-    peer_rev_mtu = rt_mtu_ub (t);
   for (uint32_t i = 0; i < t->cnt; i++)
     {
       Re *re = &t->re_arr[i];
@@ -1929,7 +1981,8 @@ rt_peer_rev_mtu_set (Rt *t, const uint8_t peer_mac[6], uint16_t peer_rev_mtu)
         continue;
       if (memcmp (re->mac, peer_mac, 6) != 0)
         continue;
-      re->peer_rev_mtu = peer_rev_mtu;
+      uint16_t ub = re_mtu_ub (t, re);
+      re->peer_rev_mtu = (peer_rev_mtu < ub) ? peer_rev_mtu : ub;
     }
 }
 
@@ -1952,7 +2005,7 @@ rt_mtu_tk (Rt *t, uint64_t sys_ts)
       re_mtu_sync (t, re);
       if (re->hld_ts != 0 && sys_ts >= re->hld_ts)
         {
-          re->mtu_ukb = rt_mtu_ub (t);
+          re->mtu_ukb = re_mtu_ub (t, re);
           if (re->mtu_ukb < re->mtu_lkg)
             re->mtu_ukb = re->mtu_lkg;
           re->mtu_st = MTU_ST_S;
@@ -2044,7 +2097,6 @@ rt_mprb_rdy (Rt *t, uint64_t sys_ts, Re *out_re, uint16_t *prb_mtu,
     return false;
   if (!t->mtu_probe)
     return false;
-  uint16_t mtu_ub = rt_mtu_ub (t);
   for (uint32_t i = 0; i < t->cnt; i++)
     {
       Re *re = &t->re_arr[i];
@@ -2055,6 +2107,7 @@ rt_mprb_rdy (Rt *t, uint64_t sys_ts, Re *out_re, uint16_t *prb_mtu,
       if (memcmp (re->mac, t->our_mac, 6) == 0)
         continue;
       re_mtu_sync (t, re);
+      uint16_t mtu_ub = re_mtu_ub (t, re);
       if (re->hld_ts != 0 && sys_ts < re->hld_ts)
         continue;
       if (re->prb_mtu != 0)
@@ -2101,8 +2154,9 @@ rt_mprb_rdy (Rt *t, uint64_t sys_ts, Re *out_re, uint16_t *prb_mtu,
             probe_mtu = (uint16_t)((re->mtu_lkg + re->mtu_ukb + 1U) / 2U);
           re->mtu_st = MTU_ST_S;
         }
-      if (probe_mtu < RT_MTU_MIN)
-        probe_mtu = RT_MTU_MIN;
+      uint16_t mtu_floor = rt_mtu_floor_re (re);
+      if (probe_mtu < mtu_floor)
+        probe_mtu = mtu_floor;
       if (probe_mtu > mtu_ub)
         probe_mtu = mtu_ub;
       uint32_t probe_id = (t->prb_nxt_id == 0) ? 1U : t->prb_nxt_id;
@@ -2147,11 +2201,12 @@ rt_pmtu_ack_ep (Rt *t, const uint8_t ip[16], uint16_t port, uint32_t probe_id,
       else if (re->bhck == BHCK_CONFIRM && probe_mtu == re->mtu_lkg)
         re->bhck = BHCK_NONE;
       uint16_t old_mtu = re->mtu_lkg;
-      uint16_t mtu_ub = rt_mtu_ub (t);
+      uint16_t mtu_ub = re_mtu_ub (t, re);
+      uint16_t mtu_floor = rt_mtu_floor_re (re);
       if (probe_mtu > mtu_ub)
         probe_mtu = mtu_ub;
-      if (probe_mtu < RT_MTU_MIN)
-        probe_mtu = RT_MTU_MIN;
+      if (probe_mtu < mtu_floor)
+        probe_mtu = mtu_floor;
       if (probe_mtu > re->mtu_lkg)
         re->mtu_lkg = probe_mtu;
       if (re->mtu_ukb < re->mtu_lkg)
@@ -2191,7 +2246,7 @@ rt_pmtu_ptb_ep (Rt *t, const uint8_t ip[16], uint16_t port, uint16_t pmtu,
     return;
   if (!t->mtu_probe)
     return;
-  uint16_t ub = rt_mtu_ub (t);
+  uint16_t ub = rt_mtu_ub_ip (t, ip);
   if (pmtu > ub)
     pmtu = ub;
   for (uint32_t i = 0; i < t->cnt; i++)
@@ -2236,17 +2291,18 @@ rt_emsg_hnd (Rt *t, const uint8_t ip[16], uint16_t port, size_t atmpt_plen,
     return;
   if (!t->mtu_probe)
     return;
-  uint16_t mtu_ub = rt_mtu_ub (t);
+  uint16_t mtu_ub = rt_mtu_ub_ip (t, ip);
+  uint16_t mtu_floor = rt_mtu_floor_ip (ip);
   uint16_t oip_oh = is_ip_v4m (ip) ? 20U : 40U;
   uint16_t ip_udp_oh = (uint16_t)(oip_oh + 8U);
   uint32_t mtu_val32 = (uint32_t)atmpt_plen + (uint32_t)ip_udp_oh;
-  if (mtu_val32 < RT_MTU_MIN)
-    mtu_val32 = RT_MTU_MIN;
+  if (mtu_val32 < mtu_floor)
+    mtu_val32 = mtu_floor;
   if (mtu_val32 > mtu_ub)
     mtu_val32 = mtu_ub;
   uint16_t atmpt_mtu = (uint16_t)mtu_val32;
   uint16_t fail_ukb
-      = (atmpt_mtu > RT_MTU_MIN) ? (uint16_t)(atmpt_mtu - 1U) : RT_MTU_MIN;
+      = (atmpt_mtu > mtu_floor) ? (uint16_t)(atmpt_mtu - 1U) : mtu_floor;
   for (uint32_t i = 0; i < t->cnt; i++)
     {
       Re *re = &t->re_arr[i];

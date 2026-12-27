@@ -5,6 +5,8 @@
 #include <string.h>
 #include <time.h>
 
+#define FRAG_BMP_WORDS ((FRAG_DATA_MAX + 63U) / 64U)
+
 static _Atomic uint64_t g_frag_drop_cnt;
 
 static void
@@ -87,7 +89,7 @@ frag_bkt_bufs_ensure (FBktData *d)
     }
   if (!d->rx_bmp)
     {
-      d->rx_bmp = malloc ((FRAG_DATA_MAX / 8U) + 1U);
+      d->rx_bmp = malloc (FRAG_BMP_WORDS * sizeof (*d->rx_bmp));
       if (!d->rx_bmp)
         {
           free (d->buf);
@@ -156,12 +158,30 @@ frag_bkt_new (const uint8_t src_mac[6], uint32_t msg_id)
     return -1;
 
   memset (m, 0, sizeof (*m));
-  memset (d->rx_bmp, 0, (FRAG_DATA_MAX / 8U) + 1U);
+  memset (d->rx_bmp, 0, FRAG_BMP_WORDS * sizeof (*d->rx_bmp));
   memcpy (m->src_mac, src_mac, 6);
   m->msg_id = msg_id;
   m->cre_ts = sys_ts ();
   m->is_act = true;
   return idx;
+}
+
+static uint16_t
+frag_mark (uint64_t *bitmap, uint16_t off, uint16_t end)
+{
+  size_t first = off / 64U;
+  size_t last = (end - 1U) / 64U;
+  uint64_t mask = UINT64_MAX << (off % 64U);
+  uint32_t added = end - off;
+  for (size_t word = first; word <= last; word++)
+    {
+      if (word == last)
+        mask &= UINT64_MAX >> (63U - (end - 1U) % 64U);
+      added -= __builtin_popcountll (bitmap[word] & mask);
+      bitmap[word] |= mask;
+      mask = UINT64_MAX;
+    }
+  return (uint16_t)added;
 }
 
 uint8_t *
@@ -205,40 +225,7 @@ frag_asm (const uint8_t src_mac[6], uint32_t msg_id, uint16_t off, bool mf,
       return NULL;
     }
   memcpy (d->buf + off, data, data_len);
-  {
-    size_t pos = off;
-    size_t left = data_len;
-    while (left > 0 && (pos & 7U) != 0)
-      {
-        uint8_t mask = (uint8_t)(1U << (pos & 7U));
-        if ((d->rx_bmp[pos >> 3] & mask) == 0)
-          {
-            d->rx_bmp[pos >> 3] |= mask;
-            m->rx_bytes++;
-          }
-        pos++;
-        left--;
-      }
-    while (left >= 8)
-      {
-        uint8_t *byte = &d->rx_bmp[pos >> 3];
-        m->rx_bytes += (uint32_t)__builtin_popcount ((unsigned)(~*byte & 0xffU));
-        *byte = 0xffU;
-        pos += 8;
-        left -= 8;
-      }
-    while (left > 0)
-      {
-        uint8_t mask = (uint8_t)(1U << (pos & 7U));
-        if ((d->rx_bmp[pos >> 3] & mask) == 0)
-          {
-            d->rx_bmp[pos >> 3] |= mask;
-            m->rx_bytes++;
-          }
-        pos++;
-        left--;
-      }
-  }
+  m->rx_bytes += frag_mark (d->rx_bmp, off, end);
 
   if (m->end_seen && m->rx_bytes == m->tot_len)
     {

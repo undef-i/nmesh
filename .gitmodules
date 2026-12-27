@@ -9,3 +9,7 @@
 [submodule "libaegis"]
 	path = ext/libaegis
 	url = https://github.com/jedisct1/libaegis
+[submodule "ext/blst"]
+	path = ext/blst
+	url = https://github.com/supranational/blst
+	ignore = dirty

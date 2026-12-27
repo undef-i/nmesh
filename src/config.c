@@ -291,10 +291,37 @@ str_to_v4 (const char *s, uint8_t out[16])
 }
 
 static int
-str_to_p (const char *s, P *p)
+p_arr_add (P **arr, size_t *cnt, size_t *cap, const uint8_t ip[16],
+           uint16_t port)
 {
-  memset (p, 0, sizeof (*p));
+  for (size_t i = 0; i < *cnt; i++)
+    if ((*arr)[i].port == port && memcmp ((*arr)[i].ip, ip, 16) == 0)
+      return 0;
+  if (*cnt == *cap)
+    {
+      size_t new_cap = *cap ? *cap * 2U : 4U;
+      if (new_cap < *cnt || new_cap > SIZE_MAX / sizeof (**arr))
+        return -1;
+      P *new_arr = realloc (*arr, sizeof (**arr) * new_cap);
+      if (!new_arr)
+        return -1;
+      *arr = new_arr;
+      *cap = new_cap;
+    }
+  memcpy ((*arr)[*cnt].ip, ip, 16);
+  (*arr)[*cnt].port = port;
+  (*cnt)++;
+  return 0;
+}
+
+static int
+str_to_p_all (const char *s, P **out, size_t *out_cnt)
+{
+  P *arr = NULL;
+  size_t cnt = 0;
+  size_t cap = 0;
   const char *p_str;
+  char addr_buf[64];
   if (s[0] == '[')
     {
       const char *r_bkt = strchr (s, ']');
@@ -304,14 +331,20 @@ str_to_p (const char *s, P *p)
       if (!sep)
         return -1;
       p_str = sep + 1;
-      char addr_buf[64];
       size_t addr_len = (size_t)(r_bkt - s - 1);
       if (addr_len >= sizeof (addr_buf))
         return -1;
       memcpy (addr_buf, s + 1, addr_len);
       addr_buf[addr_len] = '\0';
-      if (str_to_v6 (addr_buf, p->ip) != 0)
+      uint8_t ip[16];
+      if (str_to_v6 (addr_buf, ip) != 0)
         return -1;
+      unsigned long p_v = 0;
+      if (cfg_u32_prs (p_str, &p_v) != 0 || p_v < 1 || p_v > 65535)
+        return -1;
+      uint16_t port = (uint16_t)p_v;
+      if (p_arr_add (&arr, &cnt, &cap, ip, port) != 0)
+        goto fail;
     }
   else
     {
@@ -319,20 +352,31 @@ str_to_p (const char *s, P *p)
       if (!last_sep)
         return -1;
       p_str = last_sep + 1;
-      char addr_buf[64];
       size_t addr_len = (size_t)(last_sep - s);
       if (addr_len >= sizeof (addr_buf))
         return -1;
       memcpy (addr_buf, s, addr_len);
       addr_buf[addr_len] = '\0';
+      unsigned long p_v = 0;
+      if (cfg_u32_prs (p_str, &p_v) != 0 || p_v < 1 || p_v > 65535)
+        return -1;
+      uint16_t port = (uint16_t)p_v;
+      uint8_t ip[16];
       if (strchr (addr_buf, ':'))
         {
-          if (str_to_v6 (addr_buf, p->ip) != 0)
+          if (str_to_v6 (addr_buf, ip) != 0)
             return -1;
+          if (p_arr_add (&arr, &cnt, &cap, ip, port) != 0)
+            goto fail;
         }
       else
         {
-          if (str_to_v4 (addr_buf, p->ip) != 0)
+          if (str_to_v4 (addr_buf, ip) == 0)
+            {
+              if (p_arr_add (&arr, &cnt, &cap, ip, port) != 0)
+                goto fail;
+            }
+          else
             {
               struct addrinfo hints;
               memset (&hints, 0, sizeof (hints));
@@ -340,35 +384,47 @@ str_to_p (const char *s, P *p)
               hints.ai_socktype = SOCK_DGRAM;
               struct addrinfo *res = NULL;
               if (getaddrinfo (addr_buf, NULL, &hints, &res) != 0 || !res)
-                return -1;
-              bool ok = false;
-              if (res->ai_family == AF_INET)
+                goto fail;
+              for (struct addrinfo *ai = res; ai; ai = ai->ai_next)
                 {
-                  struct sockaddr_in *sa4 = (struct sockaddr_in *)res->ai_addr;
-                  memset (p->ip, 0, 16);
-                  p->ip[10] = 0xff;
-                  p->ip[11] = 0xff;
-                  memcpy (p->ip + 12, &sa4->sin_addr, 4);
-                  ok = true;
-                }
-              else if (res->ai_family == AF_INET6)
-                {
-                  struct sockaddr_in6 *sa6
-                      = (struct sockaddr_in6 *)res->ai_addr;
-                  memcpy (p->ip, &sa6->sin6_addr, 16);
-                  ok = true;
+                  uint8_t resolved[16];
+                  if (ai->ai_family == AF_INET)
+                    {
+                      struct sockaddr_in *sa4
+                          = (struct sockaddr_in *)ai->ai_addr;
+                      memset (resolved, 0, sizeof (resolved));
+                      resolved[10] = 0xff;
+                      resolved[11] = 0xff;
+                      memcpy (resolved + 12, &sa4->sin_addr, 4);
+                    }
+                  else if (ai->ai_family == AF_INET6)
+                    {
+                      struct sockaddr_in6 *sa6
+                          = (struct sockaddr_in6 *)ai->ai_addr;
+                      memcpy (resolved, &sa6->sin6_addr, 16);
+                    }
+                  else
+                    continue;
+                  if (p_arr_add (&arr, &cnt, &cap, resolved, port) != 0)
+                    {
+                      freeaddrinfo (res);
+                      goto fail;
+                    }
                 }
               freeaddrinfo (res);
-              if (!ok)
+              if (cnt == 0)
                 return -1;
             }
         }
     }
-  unsigned long p_v = 0;
-  if (cfg_u32_prs (p_str, &p_v) != 0 || p_v < 1 || p_v > 65535)
+  if (cnt == 0)
     return -1;
-  p->port = (uint16_t)p_v;
+  *out = arr;
+  *out_cnt = cnt;
   return 0;
+fail:
+  free (arr);
+  return -1;
 }
 
 static int
@@ -665,19 +721,24 @@ cfg_load (const char *path, Cfg *cfg)
         }
       if (sec == SEC_COMMON && strcmp (k, "peer") == 0)
         {
-          P p;
-          if (str_to_p (v, &p) != 0)
+          P *peers = NULL;
+          size_t peer_cnt = 0;
+          if (str_to_p_all (v, &peers, &peer_cnt) != 0)
             {
               cfg_ln_err (path, line_no, "invalid peer entry: %s", v);
               goto out;
             }
-          if (cfg_peer_rsv (cfg, cfg->peer_cnt + 1U) != 0)
+          if (cfg_peer_rsv (cfg, cfg->peer_cnt + peer_cnt) != 0)
             {
+              free (peers);
               cfg_ln_err (path, line_no,
                           "out of memory while expanding peer list");
               goto out;
             }
-          cfg->peer_arr[cfg->peer_cnt++] = p;
+          memcpy (cfg->peer_arr + cfg->peer_cnt, peers,
+                  sizeof (*peers) * peer_cnt);
+          cfg->peer_cnt += peer_cnt;
+          free (peers);
           continue;
         }
       if (sec == SEC_COMMON && strcmp (k, "bogon") == 0)
@@ -795,7 +856,7 @@ cfg_load (const char *path, Cfg *cfg)
       else if (strcmp (k, "default_phys_mtu") == 0)
         {
           unsigned long d_v = 0;
-          if (cfg_u32_prs (v, &d_v) != 0 || d_v < CFG_MTU_MIN || d_v > 65535)
+          if (cfg_u32_prs (v, &d_v) != 0 || d_v < CFG_PHYS_MTU_MIN || d_v > 65535)
             {
               cfg_ln_err (path, line_no, "invalid default_phys_mtu: %s", v);
               goto out;

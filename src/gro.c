@@ -45,10 +45,17 @@ typedef struct
   uint8_t l4_hl;
   uint8_t proto;
   bool is_v6;
-  bool act;
 } GroEnt;
 
 static GroEnt g_gro[GRO_SLOTS];
+_Static_assert (GRO_SLOTS <= 32, "GRO slots must fit the active mask");
+static uint32_t g_active[2][2];
+
+static uint32_t
+gro_active_slots (void)
+{
+  return g_active[0][0] | g_active[0][1] | g_active[1][0] | g_active[1][1];
+}
 
 static inline uint16_t
 u16_be_rd (const uint8_t *p)
@@ -154,10 +161,9 @@ gro_sum_prep (GroEnt *gro)
 }
 
 static void
-gro_ent_fls (int tap_fd, GroEnt *gro)
+gro_ent_fls (int tap_fd, int slot)
 {
-  if (!gro->act)
-    return;
+  GroEnt *gro = &g_gro[slot];
   gro_sum_prep (gro);
 
   struct virtio_net_hdr vh;
@@ -202,29 +208,32 @@ gro_ent_fls (int tap_fd, GroEnt *gro)
       atomic_fetch_add_explicit (&g_gro_drop_cnt, 1, memory_order_relaxed);
       fprintf (stderr, "gro: gso write failed errno=%d\n", errno);
     }
-  gro->act = false;
+  g_active[gro->is_v6][gro->proto == GRO_PROTO_UDP] &= ~(1U << slot);
   gro->seg_cnt = 0;
   gro->zc = false;
 }
 
 static void
+gro_fls_slots (int tap_fd, uint32_t slots)
+{
+  while (slots)
+    {
+      int slot = __builtin_ctz (slots);
+      slots &= slots - 1U;
+      gro_ent_fls (tap_fd, slot);
+    }
+}
+
+static void
 gro_fls_all_kind (int tap_fd, uint8_t proto, bool is_v6)
 {
-  for (int i = 0; i < GRO_SLOTS; i++)
-    {
-      if (!g_gro[i].act)
-        continue;
-      if (g_gro[i].proto != proto || g_gro[i].is_v6 != is_v6)
-        continue;
-      gro_ent_fls (tap_fd, &g_gro[i]);
-    }
+  gro_fls_slots (tap_fd, g_active[is_v6][proto == GRO_PROTO_UDP]);
 }
 
 void
 gro_fls_all (int tap_fd)
 {
-  for (int i = 0; i < GRO_SLOTS; i++)
-    gro_ent_fls (tap_fd, &g_gro[i]);
+  gro_fls_slots (tap_fd, gro_active_slots ());
 }
 
 static bool
@@ -254,7 +263,7 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
   int slot = (int)((sp ^ dp ^ ip[15]) % GRO_SLOTS);
   GroEnt *gro = &g_gro[slot];
 
-  if (gro->act)
+  if (gro_active_slots () & (1U << slot))
     {
       uint8_t *gro_ip = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
       uint8_t *gro_tcp = gro_ip + gro->ip_hl;
@@ -282,10 +291,10 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
           memcpy ((uint8_t *)gro_tcp + 8, tcp + 8, 8);
           gro_tcp[13] |= tcp[13];
           if ((tcp[13] & 0x09U) != 0)
-            gro_ent_fls (tap_fd, gro);
+            gro_ent_fls (tap_fd, slot);
           return true;
         }
-      gro_ent_fls (tap_fd, gro);
+      gro_ent_fls (tap_fd, slot);
     }
 
   gro->zc = zc;
@@ -313,9 +322,9 @@ gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
   gro->l4_hl = (uint8_t)tcp_hl;
   gro->proto = GRO_PROTO_TCP;
   gro->is_v6 = is_v6;
-  gro->act = true;
+  g_active[is_v6][0] |= 1U << slot;
   if ((tcp[13] & 0x09U) != 0)
-    gro_ent_fls (tap_fd, gro);
+    gro_ent_fls (tap_fd, slot);
   return true;
 }
 
@@ -338,7 +347,7 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
   int slot = (int)((sp ^ dp ^ ip[15] ^ 0x5aU) % GRO_SLOTS);
   GroEnt *gro = &g_gro[slot];
 
-  if (gro->act)
+  if (gro_active_slots () & (1U << slot))
     {
       const uint8_t *gro_ip = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
       const uint8_t *gro_udp = gro_ip + gro->ip_hl;
@@ -363,7 +372,7 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
           gro->len += pl_len;
           return true;
         }
-      gro_ent_fls (tap_fd, gro);
+      gro_ent_fls (tap_fd, slot);
     }
 
   gro->zc = zc;
@@ -391,7 +400,7 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
   gro->l4_hl = 8;
   gro->proto = GRO_PROTO_UDP;
   gro->is_v6 = is_v6;
-  gro->act = true;
+  g_active[is_v6][1] |= 1U << slot;
   return true;
 }
 
