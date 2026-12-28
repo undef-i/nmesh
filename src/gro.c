@@ -409,6 +409,59 @@ gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
   return true;
 }
 
+
+#include <ifaddrs.h>
+#include <net/if.h>
+static bool
+gro_dst_local4 (const uint8_t dst[4])
+{
+  static uint32_t addrs[64];
+  static int cnt = -1;
+  if (cnt < 0)
+    {
+      cnt = 0;
+      struct ifaddrs *ifa = NULL;
+      if (getifaddrs (&ifa) == 0)
+        {
+          for (struct ifaddrs *q = ifa; q && cnt < 64; q = q->ifa_next)
+            if (q->ifa_addr && q->ifa_addr->sa_family == AF_INET)
+              memcpy (&addrs[cnt++],
+                      &((struct sockaddr_in *)q->ifa_addr)->sin_addr, 4);
+          freeifaddrs (ifa);
+        }
+    }
+  uint32_t d;
+  memcpy (&d, dst, 4);
+  for (int i = 0; i < cnt; i++)
+    if (addrs[i] == d)
+      return true;
+  return false;
+}
+
+static bool
+gro_dst_local6 (const uint8_t dst[16])
+{
+  static uint8_t addrs[64][16];
+  static int cnt = -1;
+  if (cnt < 0)
+    {
+      cnt = 0;
+      struct ifaddrs *ifa = NULL;
+      if (getifaddrs (&ifa) == 0)
+        {
+          for (struct ifaddrs *q = ifa; q && cnt < 64; q = q->ifa_next)
+            if (q->ifa_addr && q->ifa_addr->sa_family == AF_INET6)
+              memcpy (addrs[cnt++],
+                      &((struct sockaddr_in6 *)q->ifa_addr)->sin6_addr, 16);
+          freeifaddrs (ifa);
+        }
+    }
+  for (int i = 0; i < cnt; i++)
+    if (memcmp (addrs[i], dst, 16) == 0)
+      return true;
+  return false;
+}
+
 void
 gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len, bool zc)
 {
@@ -430,6 +483,8 @@ gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len, bool zc)
     {
       const uint8_t *ip6 = frm + mac_hl;
       if (len < mac_hl + 40U)
+        goto bypass;
+      if (!gro_dst_local6 (ip6 + 24))
         goto bypass;
       if (ip6[6] == GRO_PROTO_TCP)
         {
@@ -453,6 +508,8 @@ gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len, bool zc)
         goto bypass;
       uint8_t ihl = (uint8_t)((ip4[0] & 0x0fU) * 4U);
       if (ihl < 20U || len < mac_hl + ihl + 8U)
+        goto bypass;
+      if (!gro_dst_local4 (ip4 + 16))
         goto bypass;
       if (ip4[9] == GRO_PROTO_TCP)
         {
