@@ -1,6 +1,5 @@
 .DELETE_ON_ERROR:
 
-CC = musl-gcc
 TARGET_NAME = nmesh
 BUILD_DIR = build
 

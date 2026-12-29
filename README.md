@@ -21,11 +21,6 @@ sudo ./build/release/nmesh status
 
 ```
 
-## Planned Features
-
-- [ ] Data Channel Offload support
-- [ ] UDP path forward secrecy via ephemeral ECDH rekey
-
 ## Acknowledgements
 
 - [Go Implementation of WireGuard](https://github.com/WireGuard/wireguard-go), whose userspace GSO/GRO work informed this project's packet-path design.
