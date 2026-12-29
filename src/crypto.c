@@ -962,6 +962,23 @@ agh_mac2 (__m128i st[2][6], uint8_t *mac[2], const size_t ad_len[2],
     }
 }
 
+static inline void
+agh_copy_partial (uint8_t *dst, const uint8_t *src, size_t len)
+{
+  if (len >= 8)
+    {
+      memcpy (dst, src, 8);
+      memcpy (dst + len - 8, src + len - 8, 8);
+    }
+  else if (len >= 4)
+    {
+      memcpy (dst, src, 4);
+      memcpy (dst + len - 4, src + len - 4, 4);
+    }
+  else
+    memcpy (dst, src, len);
+}
+
 __attribute__ ((target ("aes"))) static void
 agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
               const uint8_t *pt[2], const size_t pt_len[2],
@@ -972,26 +989,62 @@ agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
   __m128i st[2][6];
   agh_init2 (st, key, nonce);
   agh_absorb_ad2 (st, ad, ad_len);
-  if (!pt2_len[0] && !pt2_len[1] && pt_len[0] == pt_len[1])
+  size_t split = pt_len[0] % 16;
+  size_t prefix = (16 - split) % 16;
+  if (pt_len[0] == pt_len[1] && pt2_len[0] == pt2_len[1]
+      && (!pt2_len[0] || pt2_len[0] >= prefix))
     {
+      const uint8_t *src[2] = { pt[0], pt[1] };
+      uint8_t *dst[2] = { ct[0], ct[1] };
+      size_t len = pt_len[0];
+      if (pt2_len[0])
+        {
+          size_t offset = len - split;
+          for (size_t pos = 0; pos < offset; pos += 16)
+            for (int lane = 0; lane < 2; lane++)
+              {
+                __m128i plain = _mm_loadu_si128 (
+                    (const __m128i *)(const void *)(pt[lane] + pos));
+                _mm_storeu_si128 ((__m128i *)(void *)(ct[lane] + pos),
+                                  _mm_xor_si128 (agh_ks (st[lane]), plain));
+                agh_upd (st[lane], plain);
+              }
+          for (int lane = 0; lane < 2; lane++)
+            {
+              if (split)
+                {
+                  uint8_t block[16];
+                  agh_copy_partial (block, pt[lane] + offset, split);
+                  agh_copy_partial (block + split, pt2[lane], prefix);
+                  __m128i plain = _mm_loadu_si128 ((const __m128i *)(void *)block);
+                  _mm_storeu_si128 ((__m128i *)(void *)block,
+                                    _mm_xor_si128 (agh_ks (st[lane]), plain));
+                  agh_upd (st[lane], plain);
+                  agh_copy_partial (ct[lane] + offset, block, split);
+                  agh_copy_partial (ct2[lane], block + split, prefix);
+                }
+              src[lane] = pt2[lane] + prefix;
+              dst[lane] = ct2[lane] + prefix;
+            }
+          len = pt2_len[0] - prefix;
+        }
       __m128i a0 = st[0][0], a1 = st[0][1], a2 = st[0][2], a3 = st[0][3],
               a4 = st[0][4], a5 = st[0][5];
       __m128i b0 = st[1][0], b1 = st[1][1], b2 = st[1][2], b3 = st[1][3],
               b4 = st[1][4], b5 = st[1][5];
-      size_t len = pt_len[0];
       size_t i = 0;
       for (; i + 16 <= len; i += 16)
         {
           __m128i ma = _mm_loadu_si128 (
-              (const __m128i *)(const void *)(pt[0] + i));
+              (const __m128i *)(const void *)(src[0] + i));
           __m128i mb = _mm_loadu_si128 (
-              (const __m128i *)(const void *)(pt[1] + i));
+              (const __m128i *)(const void *)(src[1] + i));
           _mm_storeu_si128 (
-              (__m128i *)(void *)(ct[0] + i),
+              (__m128i *)(void *)(dst[0] + i),
               _mm_xor_si128 (_mm_xor_si128 (_mm_xor_si128 (a5, a4), a1),
                              _mm_xor_si128 (_mm_and_si128 (a2, a3), ma)));
           _mm_storeu_si128 (
-              (__m128i *)(void *)(ct[1] + i),
+              (__m128i *)(void *)(dst[1] + i),
               _mm_xor_si128 (_mm_xor_si128 (_mm_xor_si128 (b5, b4), b1),
                              _mm_xor_si128 (_mm_and_si128 (b2, b3), mb)));
           __m128i ta = a5, tb = b5;
@@ -1016,16 +1069,16 @@ agh_enc2_det (uint8_t *ct[2], uint8_t *ct2[2], uint8_t *mac[2],
         if (len % 16)
           {
             uint8_t pad[16] = { 0 };
-            memcpy (pad, pt[j] + i, len % 16);
+            agh_copy_partial (pad, src[j] + i, len % 16);
             __m128i m
                 = _mm_loadu_si128 ((const __m128i *)(const void *)pad);
             uint8_t out[16];
             _mm_storeu_si128 ((__m128i *)(void *)out,
                               _mm_xor_si128 (agh_ks (st[j]), m));
-            memcpy (ct[j] + i, out, len % 16);
+            agh_copy_partial (dst[j] + i, out, len % 16);
             agh_upd (st[j], m);
           }
-      size_t tot2[2] = { len, len };
+      size_t tot2[2] = { pt_len[0] + pt2_len[0], pt_len[1] + pt2_len[1] };
       agh_mac2 (st, mac, ad_len, tot2);
       return;
     }

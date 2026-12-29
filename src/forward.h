@@ -9,8 +9,11 @@
 
 typedef struct
 {
-  UdpMsg msgs[BATCH_MAX];
+  UdpMsg msgs[UDP_PND_MAX];
   int count;
+  uint8_t hop;
+  uint8_t mac[6];
+  Cry *cry;
   const UdpRxPkt *input;
 } FwdBatch;
 

@@ -171,12 +171,53 @@ fwd_hop_pulse (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                       hp_buf, hp_len);
 }
 
+static bool
+fwd_seal (FwdBatch *batch, const CryKey *key)
+{
+  uint64_t base = cry_cnt_take (batch->cry, batch->count);
+  int pos = 0;
+  for (; pos + 4 <= batch->count; pos += 4)
+    {
+      UdpMsg *msgs = batch->msgs + pos;
+      uint8_t *frames[4], *out[4];
+      size_t lengths[4], sizes[4];
+      uint64_t counters[4];
+      for (int idx = 0; idx < 4; idx++)
+        {
+          frames[idx] = msgs[idx].data;
+          lengths[idx] = msgs[idx].data_len;
+          counters[idx] = base + pos + idx;
+        }
+      if (!data_bld_zc_cnt_key4 (key, frames, lengths, 1, batch->hop,
+                                 counters, out, sizes))
+        return false;
+      for (int idx = 0; idx < 4; idx++)
+        {
+          msgs[idx].data = out[idx];
+          msgs[idx].data_len = sizes[idx];
+        }
+    }
+  for (; pos < batch->count; pos++)
+    {
+      UdpMsg *msg = &batch->msgs[pos];
+      msg->data = data_bld_zc_cnt_key (key, msg->data, msg->data_len, 1,
+                                       batch->hop, base + pos, &msg->data_len);
+      if (!msg->data)
+        return false;
+    }
+  return true;
+}
+
 void
 fwd_flush (FwdBatch *batch, Udp *udp, Rt *rt, uint64_t ts)
 {
   if (!batch || !batch->count)
     return;
-  int sent = udp_tx_arr (udp, batch->msgs, batch->count);
+  CryKey key;
+  bool ready = cry_tx_key_get (batch->cry, batch->mac, &key)
+               && fwd_seal (batch, &key);
+  cry_key_clr (&key);
+  int sent = ready ? udp_tx_arr (udp, batch->msgs, batch->count) : 0;
   if (sent > 0)
     rt_tx_ack (rt, batch->msgs[0].dst_ip, batch->msgs[0].dst_port, ts);
   for (int idx = sent > 0 ? sent : 0; idx < batch->count; idx++)
@@ -204,12 +245,13 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
   static uint8_t relay_vnet_buf[TP_PL_MAX + TAP_HR] __attribute__ ((aligned (32)));
   static uint8_t rel_dat_stage[TP_PL_MAX + TAP_HR] __attribute__ ((aligned (32)));
   size_t meta_len = pkt_vnet_meta_len (vnet_frame, vnet_len);
-  bool in_place = batch && fp.proto == TP_PROTO_UDP && meta_len
+  bool in_place = batch && fp.proto == TP_PROTO_UDP && meta_len && fp.has_tx_mac
                   && !(cfg->p2p && fp.dec.type == RT_REL)
                   && batch->input->data_len >= PKT_HDR_SZ + meta_len + frame_len
                   && batch->input->data + batch->input->data_len == vnet_frame + vnet_len;
   if (batch && batch->count
-      && (!in_place || batch->count == BATCH_MAX
+      && (!in_place || batch->count == UDP_PND_MAX || batch->hop != hop_c
+          || memcmp (batch->mac, fp.tx_mac, 6)
           || batch->msgs[0].dst_port != fp.tx_port
           || memcmp (batch->msgs[0].dst_ip, fp.tx_ip, 16)))
     fwd_flush (batch, udp, rt, ts);
@@ -239,20 +281,26 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
   if (!is_tiny && meta_len != 0
       && vnet_len + meta_len - 1U <= (size_t)fp.max_vnet)
     {
+      if (in_place)
+        {
+          if (!batch->count)
+            {
+              memcpy (batch->mac, fp.tx_mac, 6);
+              batch->cry = cry_ctx;
+              batch->hop = hop_c;
+            }
+          UdpMsg *msg = &batch->msgs[batch->count++];
+          *msg = (UdpMsg){ .dst_port = fp.tx_port, .data = relay_vnet,
+                           .data_len = vnet_len };
+          memcpy (msg->dst_ip, fp.tx_ip, 16);
+          return true;
+        }
       size_t out_len = 0;
       uint8_t *out_ptr
           = data_bld_zc (cry_ctx, relay_vnet, vnet_len, 1, hop_c,
                          fp.has_tx_mac ? fp.tx_mac : NULL, &out_len);
       if (!out_ptr || out_len == 0)
         return false;
-      if (in_place)
-        {
-          UdpMsg *msg = &batch->msgs[batch->count++];
-          *msg = (UdpMsg){ .dst_port = fp.tx_port, .data = out_ptr,
-                           .data_len = out_len };
-          memcpy (msg->dst_ip, fp.tx_ip, 16);
-          return true;
-        }
       if (!tp_send (udp, rt, cfg, fp.tx_ip, fp.tx_port, out_ptr, out_len))
         return false;
       rt_tx_ack (rt, fp.tx_ip, fp.tx_port, ts);
