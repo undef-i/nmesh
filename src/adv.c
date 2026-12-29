@@ -656,7 +656,6 @@ ent_strip_dir (AdvEnt *ent)
     return;
   memset (ent->ep_ip, 0, 16);
   ent->ep_port = 0;
-  ent->mtu = 0;
   memset (ent->nhop_mac, 0, 6);
   ent->flags &= (uint8_t)~ADV_F_SEL_DIR;
 }

@@ -1,16 +1,13 @@
 #include "gro.h"
 #include "tap.h"
+#include "udp.h"
 #include "utils.h"
-#include <arpa/inet.h>
-#include <errno.h>
 #include <linux/virtio_net.h>
-#include <stdbool.h>
-#include <stdint.h>
-#include <stdio.h>
-#include <string.h>
-#include <sys/uio.h>
-#include <unistd.h>
+#include <netinet/tcp.h>
 #include <stdatomic.h>
+#include <string.h>
+
+_Static_assert (sizeof (struct virtio_net_hdr) == VNET_HL, "vnet header size");
 
 static _Atomic uint64_t g_gro_drop_cnt;
 
@@ -20,523 +17,298 @@ gro_drop_get (void)
   return atomic_load_explicit (&g_gro_drop_cnt, memory_order_relaxed);
 }
 
-#define GRO_MAX_SZ 65535U
-#define GRO_SEG_MAX 128U
-#define GRO_SLOTS 32
-#define GRO_PROTO_TCP 6
-#define GRO_PROTO_UDP 17
-
-typedef struct
+static uint16_t
+rd16 (const uint8_t *ptr)
 {
-  uint8_t buf[GRO_MAX_SZ + 256];
-  uint8_t hdr[256];
-  struct iovec iov[GRO_SEG_MAX];
-  size_t len;
-  uint32_t seg_cnt;
-  bool zc;
-  uint8_t src_ip[16];
-  uint8_t dst_ip[16];
-  uint16_t sport;
-  uint16_t dport;
-  uint32_t nxt_seq;
-  uint16_t gso_sz;
-  uint8_t mac_hl;
-  uint8_t ip_hl;
-  uint8_t l4_hl;
-  uint8_t proto;
-  bool is_v6;
-} GroEnt;
+  return (uint16_t)((ptr[0] << 8) | ptr[1]);
+}
 
-static GroEnt g_gro[GRO_SLOTS];
-_Static_assert (GRO_SLOTS <= 32, "GRO slots must fit the active mask");
-static uint32_t g_active[2][2];
+static void
+wr16 (uint8_t *ptr, uint16_t value)
+{
+  ptr[0] = value >> 8;
+  ptr[1] = (uint8_t)value;
+}
 
 static uint32_t
-gro_active_slots (void)
+sum_add (uint32_t sum, const uint8_t *buf, size_t len)
 {
-  return g_active[0][0] | g_active[0][1] | g_active[1][0] | g_active[1][1];
-}
-
-static inline uint16_t
-u16_be_rd (const uint8_t *p)
-{
-  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
-
-static inline void
-u16_be_wr (uint8_t *p, uint16_t v)
-{
-  p[0] = (uint8_t)(v >> 8);
-  p[1] = (uint8_t)(v & 0xffU);
-}
-
-static inline uint32_t
-u32_be_rd (const uint8_t *p)
-{
-  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
-         | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-
-static uint32_t
-csum_add (uint32_t sum, const uint8_t *buf, size_t len)
-{
-  while (len > 1)
+  while (len >= 2)
     {
-      sum += ((uint32_t)buf[0] << 8) | buf[1];
+      sum += rd16 (buf);
       buf += 2;
       len -= 2;
     }
-  if (len != 0)
-    sum += (uint32_t)buf[0] << 8;
-  return sum;
+  return len ? sum + ((uint32_t)buf[0] << 8) : sum;
 }
 
 static uint16_t
-csum_fold (uint32_t sum)
+fold (uint32_t sum)
 {
-  while ((sum >> 16) != 0)
-    sum = (sum & 0xffffU) + (sum >> 16);
-  return (uint16_t)(~sum & 0xffffU);
+  sum = (sum & UINT16_MAX) + (sum >> 16);
+  return (uint16_t)(sum + (sum >> 16));
 }
 
-static uint16_t
-csum_fold_part (uint32_t sum)
+static bool
+seg_parse (const uint8_t *vnet, size_t len, VnetSeg *seg, bool gso)
 {
-  while ((sum >> 16) != 0)
-    sum = (sum & 0xffffU) + (sum >> 16);
-  return (uint16_t)(sum & 0xffffU);
-}
+  if (len < VNET_HL + ETH_HLEN || len > FRAG_DATA_MAX)
+    return false;
+  struct virtio_net_hdr vh;
+  memcpy (&vh, vnet, sizeof (vh));
+  if (gso ? (!vh.gso_size || vh.flags != VIRTIO_NET_HDR_F_NEEDS_CSUM)
+          : (vh.gso_type || vh.gso_size || vh.flags > VIRTIO_NET_HDR_F_DATA_VALID))
+    return false;
 
-static uint16_t
-ip4_hdr_sum (const uint8_t *ip4, size_t ip_hl)
-{
-  uint32_t sum = 0;
-  for (size_t i = 0; i < ip_hl; i += 2)
+  const uint8_t *frm = vnet + VNET_HL;
+  size_t size = len - VNET_HL;
+  size_t mac = ETH_HLEN;
+  uint16_t type = rd16 (frm + mac - 2);
+  if (type == 0x8100 || type == 0x88a8)
     {
-      if (i == 10)
-        continue;
-      sum += ((uint32_t)ip4[i] << 8) | ip4[i + 1];
+      mac += 4;
+      if (size < mac)
+        return false;
+      type = rd16 (frm + mac - 2);
     }
-  return csum_fold (sum);
+  const uint8_t *ip = frm + mac;
+  bool v6 = type == 0x86dd;
+  size_t off = mac + (v6 ? 40 : 20);
+  if (size < off + 8)
+    return false;
+  if (v6)
+    {
+      if (ip[0] >> 4 != 6 || rd16 (ip + 4) != size - off)
+        return false;
+    }
+  else if (type != 0x0800 || ip[0] != 0x45 || rd16 (ip + 2) != size - mac
+           || (rd16 (ip + 6) & ~0x4000U)
+           || fold (sum_add (0, ip, 20)) != UINT16_MAX)
+    return false;
+
+  uint8_t proto = ip[v6 ? 6 : 9];
+  const uint8_t *l4 = frm + off;
+  size_t l4_len = size - off;
+  bool tcp = proto == IPPROTO_TCP;
+  size_t head = off + 8;
+  uint32_t seq = 0;
+  if (tcp)
+    {
+      static const uint8_t ts_opt[] = { TCPOPT_NOP, TCPOPT_NOP,
+                                        TCPOPT_TIMESTAMP, TCPOLEN_TIMESTAMP };
+      if (l4_len < 20)
+        return false;
+      size_t thl = (l4[12] >> 4) * 4U;
+      if (thl < 20 || thl > l4_len)
+        return false;
+      if (gso)
+        {
+          uint8_t expected = v6 ? VIRTIO_NET_HDR_GSO_TCPV6 : VIRTIO_NET_HDR_GSO_TCPV4;
+          if ((vh.gso_type & ~VIRTIO_NET_HDR_GSO_ECN) != expected
+              || (l4[13] & (TH_SYN | TH_RST | TH_URG)))
+            return false;
+        }
+      else if ((l4[13] & ~TH_PUSH) != TH_ACK || (l4[12] & 15)
+               || (thl != 20 && (thl != 20 + 2 + TCPOLEN_TIMESTAMP
+                                 || memcmp (l4 + 20, ts_opt, sizeof (ts_opt)))))
+        return false;
+      head = off + thl;
+      seq = ((uint32_t)rd16 (l4 + 4) << 16) | rd16 (l4 + 6);
+    }
+  else if (proto != IPPROTO_UDP || rd16 (l4 + 4) != l4_len
+           || (gso && vh.gso_type != VIRTIO_NET_HDR_GSO_UDP_L4))
+    return false;
+  if (head >= size || vh.hdr_len > size || ((gso || vh.hdr_len) && vh.hdr_len < head))
+    return false;
+  uint32_t base = v6 ? sum_add (proto, ip + 8, 32) : sum_add (proto, ip + 12, 8);
+  uint16_t csum_off = tcp ? 16 : 6;
+  if (vh.flags == VIRTIO_NET_HDR_F_NEEDS_CSUM)
+    {
+      if (vh.csum_start != off || vh.csum_offset != csum_off
+          || rd16 (l4 + csum_off) != fold (base + l4_len))
+        return false;
+    }
+  else if ((!tcp && !rd16 (l4 + 6))
+           || fold (sum_add (base + l4_len, l4, l4_len)) != UINT16_MAX)
+    return false;
+  *seg = (VnetSeg){ .frm = frm, .mac_hl = mac, .l4_off = off, .pl_off = head,
+                    .pl_len = size - head, .seg_pl = gso ? vh.gso_size : size - head,
+                    .seq0 = seq, .sum_base = base, .is_v6 = v6, .tcp = tcp };
+  return true;
+}
+
+bool
+vnet_seg_parse (const uint8_t *vnet, size_t len, VnetSeg *seg)
+{
+  return seg_parse (vnet, len, seg, true);
 }
 
 static void
-gro_sum_prep (GroEnt *gro)
+seg_header (const VnetSeg *seg, uint8_t *dst, size_t bytes, bool gso)
 {
-  uint8_t *l3 = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
-  uint8_t *l4 = l3 + gro->ip_hl;
-  size_t l4_len = gro->len - gro->mac_hl - gro->ip_hl;
-  if (gro->is_v6)
+  uint8_t *frm = dst + VNET_HL;
+  uint8_t *ip = frm + seg->mac_hl;
+  uint8_t *l4 = frm + seg->l4_off;
+  size_t l4_len = seg->pl_off - seg->l4_off + bytes;
+  if (seg->is_v6)
+    wr16 (ip + 4, l4_len);
+  else
     {
-      u16_be_wr (l3 + 4, (uint16_t)l4_len);
-      uint32_t sum = csum_add (0, l3 + 8, 32);
-      sum += (uint32_t)((l4_len >> 16) & 0xffffU);
-      sum += (uint32_t)(l4_len & 0xffffU);
-      sum += gro->proto;
-      if (gro->proto == GRO_PROTO_TCP)
-        u16_be_wr (l4 + 16, csum_fold_part (sum));
-      else
-        {
-          u16_be_wr (l4 + 4, (uint16_t)l4_len);
-          u16_be_wr (l4 + 6, csum_fold_part (sum));
-        }
+      wr16 (ip + 2, 20 + l4_len);
+      wr16 (ip + 4, rd16 (ip + 4) + seg->pl_pos / seg->seg_pl);
+      wr16 (ip + 10, 0);
+      wr16 (ip + 10, ~fold (sum_add (0, ip, 20)));
+    }
+  if (!seg->tcp)
+    wr16 (l4 + 4, l4_len);
+  uint16_t offset = seg->tcp ? 16 : 6;
+  wr16 (l4 + offset, fold (seg->sum_base + l4_len));
+  struct virtio_net_hdr vh = { .flags = VIRTIO_NET_HDR_F_NEEDS_CSUM,
+                               .csum_start = seg->l4_off, .csum_offset = offset };
+  if (gso)
+    {
+      vh.gso_type = !seg->tcp ? VIRTIO_NET_HDR_GSO_UDP_L4
+                    : seg->is_v6 ? VIRTIO_NET_HDR_GSO_TCPV6 : VIRTIO_NET_HDR_GSO_TCPV4;
+      vh.hdr_len = seg->pl_off;
+      vh.gso_size = seg->seg_pl;
+    }
+  memcpy (dst, &vh, sizeof (vh));
+}
+
+bool
+vnet_seg_next (VnetSeg *seg, uint8_t *dst, size_t *head_len, uint8_t **payload,
+               size_t *pl_len)
+{
+  if (seg->pl_pos >= seg->pl_len)
+    return false;
+  size_t left = seg->pl_len - seg->pl_pos;
+  size_t bytes = left < seg->seg_pl ? left : seg->seg_pl;
+  memcpy (dst + VNET_HL, seg->frm, seg->pl_off);
+  if (seg->tcp)
+    {
+      uint8_t *tcp = dst + VNET_HL + seg->l4_off;
+      uint32_t seq = seg->seq0 + seg->pl_pos;
+      wr16 (tcp + 4, seq >> 16);
+      wr16 (tcp + 6, seq);
+      if (bytes < left)
+        tcp[13] &= ~(TH_FIN | TH_PUSH);
+      if (seg->pl_pos)
+        tcp[13] &= ~0x80;
+    }
+  seg_header (seg, dst, bytes, false);
+  *head_len = VNET_HL + seg->pl_off;
+  *payload = (uint8_t *)seg->frm + seg->pl_off + seg->pl_pos;
+  *pl_len = bytes;
+  seg->pl_pos += bytes;
+  return true;
+}
+
+typedef struct
+{
+  VnetSeg first;
+  size_t count;
+  size_t bytes;
+  bool zc;
+  uint8_t buf[FRAG_DATA_MAX];
+  struct iovec iov[1 + BATCH_MAX];
+} Gro;
+
+static Gro gro;
+
+static bool
+can_append (const VnetSeg *next)
+{
+  const VnetSeg *first = &gro.first;
+  if (first->mac_hl != next->mac_hl || first->is_v6 != next->is_v6
+      || first->tcp != next->tcp || first->pl_off != next->pl_off
+      || next->pl_len > first->seg_pl || gro.count >= BATCH_MAX
+      || VNET_HL + first->pl_off + gro.bytes + next->pl_len > FRAG_DATA_MAX
+      || memcmp (first->frm, next->frm, first->mac_hl))
+    return false;
+  const uint8_t *prev = first->frm + first->mac_hl;
+  const uint8_t *curr = next->frm + next->mac_hl;
+  if (first->is_v6)
+    {
+      if (memcmp (prev, curr, 4) || memcmp (prev + 6, curr + 6, 34))
+        return false;
+    }
+  else if (prev[1] != curr[1] || memcmp (prev + 6, curr + 6, 4)
+           || memcmp (prev + 12, curr + 12, 8)
+           || (uint16_t)(rd16 (prev + 4) + gro.count) != rd16 (curr + 4))
+    return false;
+  prev = first->frm + first->l4_off;
+  curr = next->frm + next->l4_off;
+  if (memcmp (prev, curr, 4))
+    return false;
+  if (!first->tcp)
+    return next->pl_len == first->seg_pl;
+  return first->seq0 + (uint32_t)gro.bytes == next->seq0
+         && !memcmp (prev + 8, curr + 8, 5) && rd16 (prev + 14) == rd16 (curr + 14)
+         && !memcmp (prev + 18, curr + 18, first->pl_off - first->l4_off - 18);
+}
+
+static void
+deliver (int fd, struct iovec *iov, int count)
+{
+  if (!tap_writev_all (fd, iov, count))
+    atomic_fetch_add_explicit (&g_gro_drop_cnt, 1, memory_order_relaxed);
+}
+
+void
+gro_fls_all (int fd)
+{
+  if (!gro.count)
+    return;
+  const VnetSeg *first = &gro.first;
+  size_t head = VNET_HL + first->pl_off;
+  if (gro.count == 1)
+    gro.iov[0] = (struct iovec){ (void *)(first->frm - VNET_HL), head + gro.bytes };
+  else
+    {
+      seg_header (first, gro.buf, gro.bytes, true);
+      gro.iov[0] = (struct iovec){ gro.buf, gro.zc ? head : head + gro.bytes };
+    }
+  deliver (fd, gro.iov, gro.zc && gro.count > 1 ? 1 + gro.count : 1);
+  gro.count = 0;
+}
+
+void
+gro_fed (int fd, const uint8_t *vnet, size_t len, bool zc)
+{
+  VnetSeg seg;
+  if (!seg_parse (vnet, len, &seg, false)
+      || !(seg.tcp ? tap_caps ()->tcp_gso : tap_caps ()->udp_gso))
+    {
+      gro_fls_all (fd);
+      struct iovec iov = { (void *)vnet, len };
+      deliver (fd, &iov, 1);
       return;
     }
-
-  u16_be_wr (l3 + 2, (uint16_t)(gro->ip_hl + l4_len));
-  l3[10] = 0;
-  l3[11] = 0;
-  u16_be_wr (l3 + 10, ip4_hdr_sum (l3, gro->ip_hl));
-  uint32_t sum = csum_add (0, l3 + 12, 8);
-  sum += gro->proto;
-  sum += (uint16_t)l4_len;
-  if (gro->proto == GRO_PROTO_TCP)
-    u16_be_wr (l4 + 16, csum_fold_part (sum));
-  else
+  if (gro.count && (gro.zc != zc || !can_append (&seg)))
+    gro_fls_all (fd);
+  size_t head = VNET_HL + seg.pl_off;
+  if (!gro.count)
     {
-      u16_be_wr (l4 + 4, (uint16_t)l4_len);
-      u16_be_wr (l4 + 6, csum_fold_part (sum));
-    }
-}
-
-static void
-gro_ent_fls (int tap_fd, int slot)
-{
-  GroEnt *gro = &g_gro[slot];
-  gro_sum_prep (gro);
-
-  struct virtio_net_hdr vh;
-  memset (&vh, 0, sizeof (vh));
-  vh.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-  if (gro->proto == GRO_PROTO_TCP)
-    {
-      vh.gso_type = gro->is_v6 ? VIRTIO_NET_HDR_GSO_TCPV6
-                               : VIRTIO_NET_HDR_GSO_TCPV4;
-      vh.csum_offset = 16;
-    }
-  else
-    {
-      vh.gso_type = VIRTIO_NET_HDR_GSO_UDP_L4;
-      vh.csum_offset = 6;
-    }
-  vh.hdr_len = (uint16_t)(gro->mac_hl + gro->ip_hl + gro->l4_hl);
-  vh.gso_size = gro->gso_sz;
-  vh.csum_start = (uint16_t)(gro->mac_hl + gro->ip_hl);
-
-  struct iovec iov[2 + GRO_SEG_MAX];
-  iov[0].iov_base = &vh;
-  iov[0].iov_len = sizeof (vh);
-  int iov_cnt;
-  if (gro->zc)
-    {
-      size_t hdr_len = (size_t)gro->mac_hl + gro->ip_hl + gro->l4_hl;
-      memcpy (gro->buf, gro->hdr, hdr_len);
-      size_t off = hdr_len;
-      for (uint32_t i = 0; i < gro->seg_cnt; i++)
+      gro.first = seg;
+      gro.zc = zc;
+      gro.bytes = 0;
+      if (!zc)
         {
-          memcpy (gro->buf + off, gro->iov[i].iov_base, gro->iov[i].iov_len);
-          off += gro->iov[i].iov_len;
+          memcpy (gro.buf, vnet, head);
+          gro.first.frm = gro.buf + VNET_HL;
         }
-      iov[1].iov_base = gro->buf;
-      iov[1].iov_len = gro->len;
-      iov_cnt = 2;
     }
-  else
-    {
-      iov[1].iov_base = gro->buf;
-      iov[1].iov_len = gro->len;
-      iov_cnt = 2;
-    }
-  if (!tap_writev_all (tap_fd, iov, iov_cnt))
-    {
-      atomic_fetch_add_explicit (&g_gro_drop_cnt, 1, memory_order_relaxed);
-      fprintf (stderr, "gro: gso write failed errno=%d\n", errno);
-    }
-  g_active[gro->is_v6][gro->proto == GRO_PROTO_UDP] &= ~(1U << slot);
-  gro->seg_cnt = 0;
-  gro->zc = false;
-}
-
-static void
-gro_fls_slots (int tap_fd, uint32_t slots)
-{
-  while (slots)
-    {
-      int slot = __builtin_ctz (slots);
-      slots &= slots - 1U;
-      gro_ent_fls (tap_fd, slot);
-    }
-}
-
-static void
-gro_fls_all_kind (int tap_fd, uint8_t proto, bool is_v6)
-{
-  gro_fls_slots (tap_fd, g_active[is_v6][proto == GRO_PROTO_UDP]);
-}
-
-void
-gro_fls_all (int tap_fd)
-{
-  gro_fls_slots (tap_fd, gro_active_slots ());
-}
-
-static bool
-gro_seg_room (const GroEnt *gro, size_t add_len)
-{
-  size_t hdr = (size_t)gro->mac_hl + gro->ip_hl + gro->l4_hl;
-  size_t pl = gro->len - hdr + add_len;
-  return (pl + gro->gso_sz - 1) / gro->gso_sz <= GRO_SEG_MAX;
-}
-
-static bool
-gro_tcp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
-             bool is_v6, bool zc)
-{
-  size_t ip_hl = is_v6 ? 40U : (size_t)((frm[mac_hl] & 0x0fU) * 4U);
-  if (ip_hl < (is_v6 ? 40U : 20U) || len < mac_hl + ip_hl + 20U)
-    return false;
-  const uint8_t *ip = frm + mac_hl;
-  const uint8_t *tcp = ip + ip_hl;
-  size_t tcp_hl = (size_t)(((tcp[12] >> 4) & 0x0fU) * 4U);
-  if (tcp_hl < 20U || len < mac_hl + ip_hl + tcp_hl + 1U)
-    return false;
-  size_t pl_len = len - mac_hl - ip_hl - tcp_hl;
-  uint32_t seq = u32_be_rd (tcp + 4);
-  uint16_t sp = u16_be_rd (tcp + 0);
-  uint16_t dp = u16_be_rd (tcp + 2);
-  int slot = (int)((sp ^ dp ^ ip[15]) % GRO_SLOTS);
-  GroEnt *gro = &g_gro[slot];
-
-  if (gro_active_slots () & (1U << slot))
-    {
-      uint8_t *gro_ip = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
-      uint8_t *gro_tcp = gro_ip + gro->ip_hl;
-      if (gro->proto == GRO_PROTO_TCP && gro->is_v6 == is_v6
-          && gro->sport == sp && gro->dport == dp
-          && gro->ip_hl == ip_hl && gro->l4_hl == tcp_hl
-          && memcmp (gro->src_ip, is_v6 ? ip + 8 : ip + 12, is_v6 ? 16 : 4) == 0
-          && memcmp (gro->dst_ip, is_v6 ? ip + 24 : ip + 16, is_v6 ? 16 : 4) == 0
-          && memcmp (gro_tcp, tcp, 4) == 0
-          && memcmp (gro_tcp + 8, tcp + 8, 8) == 0
-          && seq == gro->nxt_seq && (gro->len + pl_len) <= GRO_MAX_SZ
-          && gro_seg_room (gro, pl_len) && gro->zc == zc
-          && (!zc || gro->seg_cnt < GRO_SEG_MAX))
-        {
-          if (zc)
-            {
-              gro->iov[gro->seg_cnt].iov_base = (void *)(tcp + tcp_hl);
-              gro->iov[gro->seg_cnt].iov_len = pl_len;
-              gro->seg_cnt++;
-            }
-          else
-            memcpy (gro->buf + gro->len, tcp + tcp_hl, pl_len);
-          gro->len += pl_len;
-          gro->nxt_seq += (uint32_t)pl_len;
-          memcpy ((uint8_t *)gro_tcp + 8, tcp + 8, 8);
-          gro_tcp[13] |= tcp[13];
-          if ((tcp[13] & 0x09U) != 0)
-            gro_ent_fls (tap_fd, slot);
-          return true;
-        }
-      gro_ent_fls (tap_fd, slot);
-    }
-
-  gro->zc = zc;
-  gro->seg_cnt = 0;
+  else if (zc && gro.count == 1)
+    memcpy (gro.buf, gro.first.frm - VNET_HL, head);
+  gro.count++;
   if (zc)
-    {
-      memcpy (gro->hdr, frm, mac_hl + ip_hl + tcp_hl);
-      gro->iov[0].iov_base = (void *)(tcp + tcp_hl);
-      gro->iov[0].iov_len = pl_len;
-      gro->seg_cnt = 1;
-    }
+    gro.iov[gro.count] = (struct iovec){ (void *)(vnet + head), seg.pl_len };
   else
-    memcpy (gro->buf, frm, len);
-  gro->len = len;
-  memset (gro->src_ip, 0, sizeof (gro->src_ip));
-  memset (gro->dst_ip, 0, sizeof (gro->dst_ip));
-  memcpy (gro->src_ip, is_v6 ? ip + 8 : ip + 12, is_v6 ? 16 : 4);
-  memcpy (gro->dst_ip, is_v6 ? ip + 24 : ip + 16, is_v6 ? 16 : 4);
-  gro->sport = sp;
-  gro->dport = dp;
-  gro->nxt_seq = seq + (uint32_t)pl_len;
-  gro->gso_sz = (uint16_t)pl_len;
-  gro->mac_hl = (uint8_t)mac_hl;
-  gro->ip_hl = (uint8_t)ip_hl;
-  gro->l4_hl = (uint8_t)tcp_hl;
-  gro->proto = GRO_PROTO_TCP;
-  gro->is_v6 = is_v6;
-  g_active[is_v6][0] |= 1U << slot;
-  if ((tcp[13] & 0x09U) != 0)
-    gro_ent_fls (tap_fd, slot);
-  return true;
-}
-
-static bool
-gro_udp_try (int tap_fd, const uint8_t *frm, size_t len, size_t mac_hl,
-             bool is_v6, bool zc)
-{
-  if (!tap_caps ()->udp_gso)
-    return false;
-  size_t ip_hl = is_v6 ? 40U : (size_t)((frm[mac_hl] & 0x0fU) * 4U);
-  if (ip_hl < (is_v6 ? 40U : 20U) || len < mac_hl + ip_hl + 8U)
-    return false;
-  const uint8_t *ip = frm + mac_hl;
-  const uint8_t *udp = ip + ip_hl;
-  size_t pl_len = len - mac_hl - ip_hl - 8U;
-  if (pl_len == 0)
-    return false;
-  uint16_t sp = u16_be_rd (udp + 0);
-  uint16_t dp = u16_be_rd (udp + 2);
-  int slot = (int)((sp ^ dp ^ ip[15] ^ 0x5aU) % GRO_SLOTS);
-  GroEnt *gro = &g_gro[slot];
-
-  if (gro_active_slots () & (1U << slot))
-    {
-      const uint8_t *gro_ip = (gro->zc ? gro->hdr : gro->buf) + gro->mac_hl;
-      const uint8_t *gro_udp = gro_ip + gro->ip_hl;
-      if (gro->proto == GRO_PROTO_UDP && gro->is_v6 == is_v6
-          && gro->sport == sp && gro->dport == dp
-          && gro->ip_hl == ip_hl
-          && memcmp (gro->src_ip, is_v6 ? ip + 8 : ip + 12, is_v6 ? 16 : 4) == 0
-          && memcmp (gro->dst_ip, is_v6 ? ip + 24 : ip + 16, is_v6 ? 16 : 4) == 0
-          && memcmp (gro_udp, udp, 4) == 0 && gro->gso_sz == pl_len
-          && (gro->len + pl_len) <= GRO_MAX_SZ
-          && gro_seg_room (gro, pl_len) && gro->zc == zc
-          && (!zc || gro->seg_cnt < GRO_SEG_MAX))
-        {
-          if (zc)
-            {
-              gro->iov[gro->seg_cnt].iov_base = (void *)(udp + 8);
-              gro->iov[gro->seg_cnt].iov_len = pl_len;
-              gro->seg_cnt++;
-            }
-          else
-            memcpy (gro->buf + gro->len, udp + 8, pl_len);
-          gro->len += pl_len;
-          return true;
-        }
-      gro_ent_fls (tap_fd, slot);
-    }
-
-  gro->zc = zc;
-  gro->seg_cnt = 0;
-  if (zc)
-    {
-      memcpy (gro->hdr, frm, mac_hl + ip_hl + 8U);
-      gro->iov[0].iov_base = (void *)(udp + 8);
-      gro->iov[0].iov_len = pl_len;
-      gro->seg_cnt = 1;
-    }
-  else
-    memcpy (gro->buf, frm, len);
-  gro->len = len;
-  memset (gro->src_ip, 0, sizeof (gro->src_ip));
-  memset (gro->dst_ip, 0, sizeof (gro->dst_ip));
-  memcpy (gro->src_ip, is_v6 ? ip + 8 : ip + 12, is_v6 ? 16 : 4);
-  memcpy (gro->dst_ip, is_v6 ? ip + 24 : ip + 16, is_v6 ? 16 : 4);
-  gro->sport = sp;
-  gro->dport = dp;
-  gro->nxt_seq = 0;
-  gro->gso_sz = (uint16_t)pl_len;
-  gro->mac_hl = (uint8_t)mac_hl;
-  gro->ip_hl = (uint8_t)ip_hl;
-  gro->l4_hl = 8;
-  gro->proto = GRO_PROTO_UDP;
-  gro->is_v6 = is_v6;
-  g_active[is_v6][1] |= 1U << slot;
-  return true;
-}
-
-
-#include <ifaddrs.h>
-#include <net/if.h>
-static bool
-gro_dst_local4 (const uint8_t dst[4])
-{
-  static uint32_t addrs[64];
-  static int cnt = -1;
-  if (cnt < 0)
-    {
-      cnt = 0;
-      struct ifaddrs *ifa = NULL;
-      if (getifaddrs (&ifa) == 0)
-        {
-          for (struct ifaddrs *q = ifa; q && cnt < 64; q = q->ifa_next)
-            if (q->ifa_addr && q->ifa_addr->sa_family == AF_INET)
-              memcpy (&addrs[cnt++],
-                      &((struct sockaddr_in *)q->ifa_addr)->sin_addr, 4);
-          freeifaddrs (ifa);
-        }
-    }
-  uint32_t d;
-  memcpy (&d, dst, 4);
-  for (int i = 0; i < cnt; i++)
-    if (addrs[i] == d)
-      return true;
-  return false;
-}
-
-static bool
-gro_dst_local6 (const uint8_t dst[16])
-{
-  static uint8_t addrs[64][16];
-  static int cnt = -1;
-  if (cnt < 0)
-    {
-      cnt = 0;
-      struct ifaddrs *ifa = NULL;
-      if (getifaddrs (&ifa) == 0)
-        {
-          for (struct ifaddrs *q = ifa; q && cnt < 64; q = q->ifa_next)
-            if (q->ifa_addr && q->ifa_addr->sa_family == AF_INET6)
-              memcpy (addrs[cnt++],
-                      &((struct sockaddr_in6 *)q->ifa_addr)->sin6_addr, 16);
-          freeifaddrs (ifa);
-        }
-    }
-  for (int i = 0; i < cnt; i++)
-    if (memcmp (addrs[i], dst, 16) == 0)
-      return true;
-  return false;
-}
-
-void
-gro_fed (int tap_fd, const uint8_t *vnet_frm, size_t vnet_len, bool zc)
-{
-  if (!vnet_frm || vnet_len <= VNET_HL + ETH_HLEN)
-    return;
-  const uint8_t *frm = vnet_frm + VNET_HL;
-  size_t len = vnet_len - VNET_HL;
-  size_t mac_hl = ETH_HLEN;
-  if (len < mac_hl + 20U)
-    goto bypass;
-  uint16_t eth_type = u16_be_rd (frm + 12);
-  if ((eth_type == 0x8100U || eth_type == 0x88A8U) && len >= ETH_HLEN + 4U + 20U)
-    {
-      mac_hl = ETH_HLEN + 4U;
-      eth_type = u16_be_rd (frm + 16);
-    }
-
-  if (eth_type == 0x86DDU)
-    {
-      const uint8_t *ip6 = frm + mac_hl;
-      if (len < mac_hl + 40U)
-        goto bypass;
-      if (!gro_dst_local6 (ip6 + 24))
-        goto bypass;
-      if (ip6[6] == GRO_PROTO_TCP)
-        {
-          gro_fls_all_kind (tap_fd, GRO_PROTO_UDP, true);
-          if (gro_tcp_try (tap_fd, frm, len, mac_hl, true, zc))
-            return;
-        }
-      else if (ip6[6] == GRO_PROTO_UDP)
-        {
-          gro_fls_all_kind (tap_fd, GRO_PROTO_TCP, true);
-          if (gro_udp_try (tap_fd, frm, len, mac_hl, true, zc))
-            return;
-        }
-      goto bypass;
-    }
-
-  if (eth_type == 0x0800U)
-    {
-      const uint8_t *ip4 = frm + mac_hl;
-      if (len < mac_hl + 20U)
-        goto bypass;
-      uint8_t ihl = (uint8_t)((ip4[0] & 0x0fU) * 4U);
-      if (ihl < 20U || len < mac_hl + ihl + 8U)
-        goto bypass;
-      if (!gro_dst_local4 (ip4 + 16))
-        goto bypass;
-      if (ip4[9] == GRO_PROTO_TCP)
-        {
-          gro_fls_all_kind (tap_fd, GRO_PROTO_UDP, false);
-          if (gro_tcp_try (tap_fd, frm, len, mac_hl, false, zc))
-            return;
-        }
-      else if (ip4[9] == GRO_PROTO_UDP)
-        {
-          gro_fls_all_kind (tap_fd, GRO_PROTO_TCP, false);
-          if (gro_udp_try (tap_fd, frm, len, mac_hl, false, zc))
-            return;
-        }
-      goto bypass;
-    }
-
-bypass:
-  gro_fls_all (tap_fd);
-  struct iovec iov = { .iov_base = (void *)vnet_frm, .iov_len = vnet_len };
-  if (!tap_writev_all (tap_fd, &iov, 1))
-    {
-      static uint64_t last_log_ts;
-      uint64_t now = sys_ts ();
-      if (now - last_log_ts > 5000ULL)
-        {
-          perror ("gro: bypass write");
-          last_log_ts = now;
-        }
-    }
+    memcpy (gro.buf + head + gro.bytes, vnet + head, seg.pl_len);
+  gro.bytes += seg.pl_len;
+  bool push = seg.tcp && (seg.frm[seg.l4_off + 13] & TH_PUSH);
+  if (push && gro.count > 1)
+    gro.buf[VNET_HL + seg.l4_off + 13] |= TH_PUSH;
+  if (push || seg.pl_len < gro.first.seg_pl || gro.count == BATCH_MAX)
+    gro_fls_all (fd);
 }

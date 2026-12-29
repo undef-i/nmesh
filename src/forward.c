@@ -102,7 +102,7 @@ typedef struct
   uint8_t tx_mac[6];
   bool has_tx_mac;
   uint16_t pmtu;
-  bool use_tcp;
+  TpProto proto;
   uint16_t max_vnet;
   size_t chunk_max;
 } FwdPath;
@@ -126,11 +126,11 @@ fwd_resolve (Rt *rt, const Cfg *cfg, const uint8_t dest_mac[6],
       return false;
     }
   fp->pmtu = rt_mtu (rt, &fp->dec);
-  fp->use_tcp = tx_path_use_tcp (rt, cfg, fp->tx_ip, fp->tx_port);
-  fp->max_vnet = fp->use_tcp ? tp_vnet_cap_get ()
-                             : tnl_vnet_cap_get (fp->pmtu, fp->tx_ip);
-  fp->chunk_max = fp->use_tcp ? pkt_frag_pl_cap_get (true)
-                              : tnl_frag_pl_cap_get (fp->max_vnet, true);
+  fp->proto = cfg_tp_pick (cfg, rt_ep_tp_mask (rt, fp->tx_ip, fp->tx_port));
+  bool tcp = fp->proto == TP_PROTO_TCP;
+  fp->max_vnet = tcp ? tp_vnet_cap_get () : tnl_vnet_cap_get (fp->pmtu, fp->tx_ip);
+  fp->chunk_max = tcp ? pkt_frag_pl_cap_get (true)
+                      : tnl_frag_pl_cap_get (fp->max_vnet, true);
   if (fp->chunk_max == 0)
     fwd_drop_note ();
   return fp->chunk_max != 0;
@@ -171,11 +171,24 @@ fwd_hop_pulse (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                       hp_buf, hp_len);
 }
 
+void
+fwd_flush (FwdBatch *batch, Udp *udp, Rt *rt, uint64_t ts)
+{
+  if (!batch || !batch->count)
+    return;
+  int sent = udp_tx_arr (udp, batch->msgs, batch->count);
+  if (sent > 0)
+    rt_tx_ack (rt, batch->msgs[0].dst_ip, batch->msgs[0].dst_port, ts);
+  for (int idx = sent > 0 ? sent : 0; idx < batch->count; idx++)
+    fwd_drop_note ();
+  batch->count = 0;
+}
+
 bool
 rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
-             const uint8_t dest_mac[6], const uint8_t *vnet_frame,
+             const uint8_t dest_mac[6], uint8_t *vnet_frame,
              size_t vnet_len, uint8_t hop_c, uint64_t ts,
-             const uint8_t src_ip[16], uint16_t src_port)
+             const uint8_t src_ip[16], uint16_t src_port, FwdBatch *batch)
 {
   if (!udp || !cry_ctx || !rt || !cfg || !dest_mac || !vnet_frame)
     return false;
@@ -190,13 +203,27 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
     return false;
   static uint8_t relay_vnet_buf[TP_PL_MAX + TAP_HR] __attribute__ ((aligned (32)));
   static uint8_t rel_dat_stage[TP_PL_MAX + TAP_HR] __attribute__ ((aligned (32)));
-  uint8_t *relay_vnet = relay_vnet_buf + TAP_HR + PKT_HDR_SZ;
-  memcpy (relay_vnet, vnet_frame, vnet_len);
+  size_t meta_len = pkt_vnet_meta_len (vnet_frame, vnet_len);
+  bool in_place = batch && fp.proto == TP_PROTO_UDP && meta_len
+                  && !(cfg->p2p && fp.dec.type == RT_REL)
+                  && batch->input->data_len >= PKT_HDR_SZ + meta_len + frame_len
+                  && batch->input->data + batch->input->data_len == vnet_frame + vnet_len;
+  if (batch && batch->count
+      && (!in_place || batch->count == BATCH_MAX
+          || batch->msgs[0].dst_port != fp.tx_port
+          || memcmp (batch->msgs[0].dst_ip, fp.tx_ip, 16)))
+    fwd_flush (batch, udp, rt, ts);
+  uint8_t *relay_vnet = vnet_frame;
+  if (!in_place)
+    {
+      relay_vnet = relay_vnet_buf + TAP_HR + PKT_HDR_SZ;
+      memcpy (relay_vnet, vnet_frame, vnet_len);
+    }
   uint8_t *frame_pkt = relay_vnet + VNET_HL;
   size_t l3_off = ETH_HLEN;
   uint16_t eth_type = 0;
   frame_l3_info_get (frame_pkt, frame_len, &l3_off, &eth_type);
-  if (!fp.use_tcp && (eth_type == 0x0800U || eth_type == 0x86DDU)
+  if (fp.proto != TP_PROTO_TCP && (eth_type == 0x0800U || eth_type == 0x86DDU)
       && frame_len > l3_off)
     {
       uint16_t max_in_l3 = tnl_inner_l3_cap_get (fp.max_vnet, l3_off);
@@ -209,7 +236,6 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
       is_tiny = (fp.chunk_max < 64U)
                 && is_tcp_syn (frame_pkt + l3_off, frame_len - l3_off);
     }
-  size_t meta_len = pkt_vnet_meta_len (relay_vnet, vnet_len);
   if (!is_tiny && meta_len != 0
       && vnet_len + meta_len - 1U <= (size_t)fp.max_vnet)
     {
@@ -219,12 +245,21 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                          fp.has_tx_mac ? fp.tx_mac : NULL, &out_len);
       if (!out_ptr || out_len == 0)
         return false;
+      if (in_place)
+        {
+          UdpMsg *msg = &batch->msgs[batch->count++];
+          *msg = (UdpMsg){ .dst_port = fp.tx_port, .data = out_ptr,
+                           .data_len = out_len };
+          memcpy (msg->dst_ip, fp.tx_ip, 16);
+          return true;
+        }
       if (!tp_send (udp, rt, cfg, fp.tx_ip, fp.tx_port, out_ptr, out_len))
         return false;
       rt_tx_ack (rt, fp.tx_ip, fp.tx_port, ts);
     }
   else
     {
+      fwd_flush (batch, udp, rt, ts);
       size_t frag_vnet_max = frag_vnet_len_max (fp.chunk_max);
       if (frag_vnet_max == 0 || vnet_len > frag_vnet_max)
         return false;

@@ -7,10 +7,18 @@
 #include <stddef.h>
 #include <stdint.h>
 
+typedef struct
+{
+  UdpMsg msgs[BATCH_MAX];
+  int count;
+  const UdpRxPkt *input;
+} FwdBatch;
+
+void fwd_flush (FwdBatch *batch, Udp *udp, Rt *rt, uint64_t ts);
 bool rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
-                  const uint8_t dest_mac[6], const uint8_t *vnet_frame,
+                  const uint8_t dest_mac[6], uint8_t *vnet_frame,
                   size_t vnet_len, uint8_t hop_c, uint64_t ts,
-                  const uint8_t src_ip[16], uint16_t src_port);
+                  const uint8_t src_ip[16], uint16_t src_port, FwdBatch *batch);
 
 bool relay_fwd_frag (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                      const uint8_t dest_mac[6], uint32_t mid,

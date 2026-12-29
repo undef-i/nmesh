@@ -166,6 +166,7 @@ typedef struct LoopRxCtx
   bool has_id;
   bool direct;
   bool zc_ok;
+  FwdBatch *fwd;
 } LoopRxCtx;
 static bool on_tcp_frame (const uint8_t *frame, size_t len, const TpSrc *src,
                           void *arg);
@@ -2241,38 +2242,6 @@ typedef struct
   bool is_val;
 } TapFast;
 
-typedef struct
-{
-  const uint8_t *frm;
-  size_t frm_len;
-  size_t mac_hl;
-  size_t ip_hl;
-  size_t udp_off;
-  size_t pl_off;
-  size_t pl_len;
-  size_t pl_pos;
-  size_t seg_pl;
-  uint32_t sum_base;
-  bool is_v6;
-} TapUso;
-
-typedef struct
-{
-  const uint8_t *frm;
-  size_t frm_len;
-  size_t mac_hl;
-  size_t ip_hl;
-  size_t tcp_off;
-  size_t pl_off;
-  size_t pl_len;
-  size_t pl_pos;
-  size_t seg_pl;
-  uint8_t tcp_hl;
-  uint8_t tcp_flags;
-  uint32_t seq0;
-  bool is_v6;
-} TapTso;
-
 #define TAP_TSO_PAR_MIN 12
 #define TAP_TSO_PAR_MAX 64
 
@@ -2287,7 +2256,7 @@ typedef struct
   bool result_held;
   bool stop;
   bool ok;
-  TapTso tso;
+  VnetSeg tso;
   Cry *cry_ctx;
   CryKey key;
   TapTxPath tx_path;
@@ -2369,7 +2338,7 @@ tap_run_get (void)
   if (!tap_run)
     return NULL;
   tap_run->frag_bufs
-      = buf_alloc_align (32, sizeof (*tap_run->frag_bufs) * 64);
+      = buf_alloc_align (32, sizeof (*tap_run->frag_bufs) * BATCH_MAX);
   tap_run->uso_bufs = buf_alloc_align (32,
                                        sizeof (*tap_run->uso_bufs)
                                            * TAP_TSO_PAR_MAX);
@@ -2430,501 +2399,16 @@ static bool tap_data_fast_cnt (Udp *udp, const CryKey *key,
 static bool tap_msg_add (Udp *udp, const UdpMsg *msg, uint64_t now,
                          UdpMsg batch_arr[BATCH_MAX], int *bc);
 
-static inline uint16_t
-tap_u16_rd (const uint8_t *p)
-{
-  return (uint16_t)(((uint16_t)p[0] << 8) | p[1]);
-}
-
-static inline void
-tap_u16_wr (uint8_t *p, uint16_t v)
-{
-  p[0] = (uint8_t)(v >> 8);
-  p[1] = (uint8_t)(v & 0xffU);
-}
-
-static inline uint32_t
-tap_u32_rd (const uint8_t *p)
-{
-  return ((uint32_t)p[0] << 24) | ((uint32_t)p[1] << 16)
-         | ((uint32_t)p[2] << 8) | (uint32_t)p[3];
-}
-
-static inline void
-tap_u32_wr (uint8_t *p, uint32_t v)
-{
-  p[0] = (uint8_t)(v >> 24);
-  p[1] = (uint8_t)(v >> 16);
-  p[2] = (uint8_t)(v >> 8);
-  p[3] = (uint8_t)(v & 0xffU);
-}
-
-static uint32_t
-tap_sum_add (uint32_t sum, const uint8_t *buf, size_t len)
-{
-  while (len > 1)
-    {
-      sum += ((uint32_t)buf[0] << 8) | buf[1];
-      buf += 2;
-      len -= 2;
-    }
-  if (len != 0)
-    sum += (uint32_t)buf[0] << 8;
-  return sum;
-}
-
-static uint16_t
-tap_sum_fld (uint32_t sum)
-{
-  while ((sum >> 16) != 0)
-    sum = (sum & 0xffffU) + (sum >> 16);
-  return (uint16_t)(~sum & 0xffffU);
-}
-
-static uint16_t
-tap_ip4_sum (const uint8_t *ip4, size_t ip_hl)
-{
-  uint32_t sum = 0;
-  for (size_t i = 0; i < ip_hl; i += 2)
-    {
-      if (i == 10)
-        continue;
-      sum += ((uint32_t)ip4[i] << 8) | ip4[i + 1];
-    }
-  return tap_sum_fld (sum);
-}
-
-static uint32_t
-tap_udp_sum_base (const uint8_t *ip, const uint8_t *udp, bool is_v6)
-{
-  uint32_t sum = 0;
-  if (is_v6)
-    {
-      sum = tap_sum_add (sum, ip + 8, 32);
-    }
-  else
-    {
-      sum = tap_sum_add (sum, ip + 12, 8);
-    }
-  sum += 17U;
-  (void)udp;
-  return sum;
-}
-
-static uint16_t
-tap_sum_part (uint32_t sum)
-{
-  while ((sum >> 16) != 0)
-    sum = (sum & 0xffffU) + (sum >> 16);
-  return (uint16_t)(sum & 0xffffU);
-}
-
-static uint16_t
-tap_l4_part_v4 (const uint8_t *ip4, uint8_t proto, size_t l4_len)
-{
-  uint32_t sum = tap_sum_add (0, ip4 + 12, 8);
-  sum += proto;
-  sum += (uint16_t)l4_len;
-  return tap_sum_part (sum);
-}
-
-static uint16_t
-tap_l4_part_v6 (const uint8_t *ip6, uint8_t proto, size_t l4_len)
-{
-  uint32_t sum = tap_sum_add (0, ip6 + 8, 32);
-  sum += (uint32_t)((l4_len >> 16) & 0xffffU);
-  sum += (uint32_t)(l4_len & 0xffffU);
-  sum += proto;
-  return tap_sum_part (sum);
-}
-
-static void
-tap_seg_vnet_csum (uint8_t *dst_vnet, size_t csum_start, uint16_t csum_off)
-{
-  struct virtio_net_hdr vh;
-  memset (&vh, 0, sizeof (vh));
-  vh.flags = VIRTIO_NET_HDR_F_NEEDS_CSUM;
-  vh.csum_start = (uint16_t)csum_start;
-  vh.csum_offset = csum_off;
-  memcpy (dst_vnet, &vh, sizeof (vh));
-}
-
 static bool
-tap_vnet_hdr_load (const uint8_t *vnet_frm, size_t vnet_len,
-                   struct virtio_net_hdr *vh)
+tap_seg_copy (VnetSeg *seg, uint8_t *dst, size_t *len)
 {
-  if (!vnet_frm || !vh || vnet_len < sizeof (*vh) || VNET_HL < sizeof (*vh))
+  uint8_t *payload;
+  size_t head, bytes;
+  if (!vnet_seg_next (seg, dst, &head, &payload, &bytes))
     return false;
-  memcpy (vh, vnet_frm, sizeof (*vh));
+  memcpy (dst + head, payload, bytes);
+  *len = head + bytes;
   return true;
-}
-
-static bool
-tap_tso_fit (const uint8_t *vnet_frm, size_t vnet_len, TapTso *tso)
-{
-  if (!vnet_frm || !tso || vnet_len <= VNET_HL + ETH_HLEN + 20U + 20U)
-    return false;
-  struct virtio_net_hdr vh;
-  if (!tap_vnet_hdr_load (vnet_frm, vnet_len, &vh))
-    return false;
-  uint8_t gso_t = (uint8_t)(vh.gso_type & (uint8_t)~VIRTIO_NET_HDR_GSO_ECN);
-  if (gso_t != VIRTIO_NET_HDR_GSO_TCPV4 && gso_t != VIRTIO_NET_HDR_GSO_TCPV6)
-    return false;
-  if (vh.gso_size == 0)
-    return false;
-  if ((vh.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) == 0)
-    return false;
-  if (vh.hdr_len < (uint16_t)(ETH_HLEN + 20U + 20U))
-    return false;
-  if (vh.hdr_len >= vnet_len)
-    return false;
-  if (vh.gso_size > 65535U / 4U)
-    return false;
-
-  const uint8_t *frm = vnet_frm + VNET_HL;
-  size_t frm_len = vnet_len - VNET_HL;
-  size_t mac_hl = ETH_HLEN;
-  uint16_t eth_t = tap_u16_rd (frm + 12);
-  if ((eth_t == 0x8100U || eth_t == 0x88A8U) && frm_len >= ETH_HLEN + 4U + 20U)
-    {
-      mac_hl = ETH_HLEN + 4U;
-      eth_t = tap_u16_rd (frm + 16);
-    }
-
-  memset (tso, 0, sizeof (*tso));
-  tso->frm = frm;
-  tso->frm_len = frm_len;
-  tso->mac_hl = mac_hl;
-  tso->seg_pl = vh.gso_size;
-
-  if (eth_t == 0x86DDU)
-    {
-      if (frm_len < mac_hl + 40U + 20U)
-        return false;
-      const uint8_t *ip6 = frm + mac_hl;
-      if (ip6[6] != 6U)
-        return false;
-      tso->is_v6 = true;
-      tso->ip_hl = 40U;
-    }
-  else if (eth_t == 0x0800U)
-    {
-      if (frm_len < mac_hl + 20U + 20U)
-        return false;
-      const uint8_t *ip4 = frm + mac_hl;
-      size_t ip_hl = (size_t)((ip4[0] & 0x0fU) * 4U);
-      if (ip_hl < 20U || frm_len < mac_hl + ip_hl + 20U)
-        return false;
-      if (ip4[9] != 6U)
-        return false;
-      tso->is_v6 = false;
-      tso->ip_hl = ip_hl;
-    }
-  else
-    return false;
-
-  tso->tcp_off = mac_hl + tso->ip_hl;
-  tso->tcp_hl = (uint8_t)(((frm[tso->tcp_off + 12] >> 4) & 0x0fU) * 4U);
-  if (tso->tcp_hl < 20U || tso->tcp_hl > 60U
-      || frm_len < tso->tcp_off + tso->tcp_hl)
-    return false;
-  if (vh.hdr_len != (uint16_t)(tso->tcp_off + tso->tcp_hl))
-    return false;
-  if (vh.csum_start != tso->tcp_off || vh.csum_offset != 16)
-    return false;
-  tso->pl_off = tso->tcp_off + tso->tcp_hl;
-  if (frm_len <= tso->pl_off)
-    return false;
-  tso->pl_len = frm_len - tso->pl_off;
-  if (tso->pl_len <= tso->seg_pl)
-    return false;
-  if ((tso->pl_len / tso->seg_pl) > 256U)
-    return false;
-  tso->tcp_flags = frm[tso->tcp_off + 13];
-  tso->seq0 = tap_u32_rd (frm + tso->tcp_off + 4);
-  return true;
-}
-
-
-static size_t
-tap_gso_seg_stage (const uint8_t *frm, size_t pl_off, size_t pl_pos,
-                   size_t pl_len, size_t seg_pl, uint8_t *dst_vnet)
-{
-  if (pl_pos >= pl_len)
-    return 0;
-  size_t chunk_len = pl_len - pl_pos;
-  if (chunk_len > seg_pl)
-    chunk_len = seg_pl;
-  memset (dst_vnet, 0, VNET_HL);
-  uint8_t *dst = dst_vnet + VNET_HL;
-  memcpy (dst, frm, pl_off);
-  memcpy (dst + pl_off, frm + pl_off + pl_pos, chunk_len);
-  return chunk_len;
-}
-
-static bool
-tap_tso_seg (TapTso *tso, uint8_t *dst_vnet, size_t *dst_len)
-{
-  if (!tso || !dst_vnet || !dst_len)
-    return false;
-  size_t chunk_len = tap_gso_seg_stage (tso->frm, tso->pl_off, tso->pl_pos,
-                                        tso->pl_len, tso->seg_pl, dst_vnet);
-  if (chunk_len == 0)
-    return false;
-  bool is_last = (tso->pl_pos + chunk_len) >= tso->pl_len;
-
-  uint8_t *frm = dst_vnet + VNET_HL;
-
-  uint8_t *ip = frm + tso->mac_hl;
-  uint8_t *tcp = frm + tso->tcp_off;
-  uint32_t seq = tso->seq0 + (uint32_t)tso->pl_pos;
-  tap_u32_wr (tcp + 4, seq);
-  uint8_t flags = tso->tcp_flags;
-  if (!is_last)
-    flags &= (uint8_t)~(0x01U | 0x08U | 0x04U);
-  if (tso->pl_pos > 0)
-    flags &= (uint8_t)~0x80U;
-  tcp[13] = flags;
-
-  size_t tcp_len = tso->tcp_hl + chunk_len;
-  if (tso->is_v6)
-    {
-      tap_u16_wr (ip + 4, (uint16_t)tcp_len);
-      tap_u16_wr (tcp + 16, tap_l4_part_v6 (ip, 6U, tcp_len));
-    }
-  else
-    {
-      uint16_t ip_len = (uint16_t)(tso->ip_hl + tcp_len);
-      tap_u16_wr (ip + 2, ip_len);
-      ip[10] = 0;
-      ip[11] = 0;
-      tap_u16_wr (ip + 10, tap_ip4_sum (ip, tso->ip_hl));
-      tap_u16_wr (tcp + 16, tap_l4_part_v4 (ip, 6U, tcp_len));
-    }
-  tap_seg_vnet_csum (dst_vnet, tso->tcp_off, 16);
-
-  *dst_len = VNET_HL + tso->pl_off + chunk_len;
-  tso->pl_pos += chunk_len;
-  return true;
-}
-
-static bool
-tap_uso_fit (const uint8_t *vnet_frm, size_t vnet_len, TapUso *uso)
-{
-  if (!vnet_frm || !uso || vnet_len <= VNET_HL + ETH_HLEN + 20U + 8U)
-    return false;
-  struct virtio_net_hdr vh;
-  if (!tap_vnet_hdr_load (vnet_frm, vnet_len, &vh))
-    return false;
-  uint8_t gso_t = (uint8_t)(vh.gso_type & (uint8_t)~VIRTIO_NET_HDR_GSO_ECN);
-  if (gso_t != VIRTIO_NET_HDR_GSO_UDP && gso_t != VIRTIO_NET_HDR_GSO_UDP_L4)
-    return false;
-  if (vh.gso_size == 0)
-    return false;
-  if ((vh.flags & VIRTIO_NET_HDR_F_NEEDS_CSUM) == 0)
-    return false;
-  if (vh.hdr_len < (uint16_t)(ETH_HLEN + 20U + 8U))
-    return false;
-  if (vh.hdr_len >= vnet_len)
-    return false;
-
-  const uint8_t *frm = vnet_frm + VNET_HL;
-  size_t frm_len = vnet_len - VNET_HL;
-  size_t mac_hl = ETH_HLEN;
-  uint16_t eth_t = tap_u16_rd (frm + 12);
-  if ((eth_t == 0x8100U || eth_t == 0x88A8U) && frm_len >= ETH_HLEN + 4U + 20U)
-    {
-      mac_hl = ETH_HLEN + 4U;
-      eth_t = tap_u16_rd (frm + 16);
-    }
-
-  memset (uso, 0, sizeof (*uso));
-  uso->frm = frm;
-  uso->frm_len = frm_len;
-  uso->mac_hl = mac_hl;
-  uso->seg_pl = vh.gso_size;
-
-  if (eth_t == 0x86DDU)
-    {
-      if (frm_len < mac_hl + 40U + 8U)
-        return false;
-      const uint8_t *ip6 = frm + mac_hl;
-      if (ip6[6] != 17U)
-        return false;
-      uso->is_v6 = true;
-      uso->ip_hl = 40U;
-    }
-  else if (eth_t == 0x0800U)
-    {
-      if (frm_len < mac_hl + 20U + 8U)
-        return false;
-      const uint8_t *ip4 = frm + mac_hl;
-      size_t ip_hl = (size_t)((ip4[0] & 0x0fU) * 4U);
-      if (ip_hl < 20U || frm_len < mac_hl + ip_hl + 8U)
-        return false;
-      if (ip4[9] != 17U)
-        return false;
-      uso->is_v6 = false;
-      uso->ip_hl = ip_hl;
-    }
-  else
-    return false;
-
-  uso->udp_off = mac_hl + uso->ip_hl;
-  uso->pl_off = uso->udp_off + 8U;
-  if (vh.hdr_len != (uint16_t)uso->pl_off)
-    return false;
-  if (vh.csum_start != uso->udp_off || vh.csum_offset != 6)
-    return false;
-  if (frm_len <= uso->pl_off || uso->seg_pl == 0)
-    return false;
-  uso->pl_len = frm_len - uso->pl_off;
-  if (uso->pl_len <= uso->seg_pl)
-    return false;
-  uso->sum_base
-      = tap_udp_sum_base (frm + uso->mac_hl, frm + uso->udp_off, uso->is_v6);
-  return true;
-}
-
-static bool
-tap_uso_seg (TapUso *uso, uint8_t *dst_vnet, size_t *dst_len)
-{
-  if (!uso || !dst_vnet || !dst_len)
-    return false;
-  size_t chunk_len = tap_gso_seg_stage (uso->frm, uso->pl_off, uso->pl_pos,
-                                        uso->pl_len, uso->seg_pl, dst_vnet);
-  if (chunk_len == 0)
-    return false;
-
-  uint8_t *frm = dst_vnet + VNET_HL;
-
-  uint8_t *ip = frm + uso->mac_hl;
-  uint8_t *udp = frm + uso->udp_off;
-  uint16_t udp_len = (uint16_t)(8U + chunk_len);
-  tap_u16_wr (udp + 4, udp_len);
-  if (uso->is_v6)
-    tap_u16_wr (ip + 4, udp_len);
-  else
-    {
-      uint16_t ip_len = (uint16_t)(uso->ip_hl + udp_len);
-      tap_u16_wr (ip + 2, ip_len);
-      ip[10] = 0;
-      ip[11] = 0;
-      tap_u16_wr (ip + 10, tap_ip4_sum (ip, uso->ip_hl));
-    }
-  tap_u16_wr (udp + 6, tap_sum_part (uso->sum_base + (uint32_t)udp_len));
-  tap_seg_vnet_csum (dst_vnet, uso->udp_off, 6);
-
-  *dst_len = VNET_HL + uso->pl_off + chunk_len;
-  uso->pl_pos += chunk_len;
-  return true;
-}
-
-static bool
-tap_tso_seg_zc (TapTso *tso, uint8_t *dst_vnet, size_t *head_len,
-                uint8_t **pl, size_t *pl_len)
-{
-  if (!tso || !dst_vnet || !head_len || !pl || !pl_len)
-    return false;
-  if (tso->pl_pos >= tso->pl_len)
-    return false;
-  size_t chunk_len = tso->pl_len - tso->pl_pos;
-  if (chunk_len > tso->seg_pl)
-    chunk_len = tso->seg_pl;
-  bool is_last = (tso->pl_pos + chunk_len) >= tso->pl_len;
-  memset (dst_vnet, 0, VNET_HL);
-  uint8_t *frm = dst_vnet + VNET_HL;
-  memcpy (frm, tso->frm, tso->pl_off);
-  uint8_t *ip = frm + tso->mac_hl;
-  uint8_t *tcp = frm + tso->tcp_off;
-  tap_u32_wr (tcp + 4, tso->seq0 + (uint32_t)tso->pl_pos);
-  uint8_t flags = tso->tcp_flags;
-  if (!is_last)
-    flags &= (uint8_t)~(0x01U | 0x08U | 0x04U);
-  if (tso->pl_pos > 0)
-    flags &= (uint8_t)~0x80U;
-  tcp[13] = flags;
-  size_t tcp_len = tso->tcp_hl + chunk_len;
-  if (tso->is_v6)
-    {
-      tap_u16_wr (ip + 4, (uint16_t)tcp_len);
-      tap_u16_wr (tcp + 16, tap_l4_part_v6 (ip, 6U, tcp_len));
-    }
-  else
-    {
-      tap_u16_wr (ip + 2, (uint16_t)(tso->ip_hl + tcp_len));
-      ip[10] = 0;
-      ip[11] = 0;
-      tap_u16_wr (ip + 10, tap_ip4_sum (ip, tso->ip_hl));
-      tap_u16_wr (tcp + 16, tap_l4_part_v4 (ip, 6U, tcp_len));
-    }
-  tap_seg_vnet_csum (dst_vnet, tso->tcp_off, 16);
-  *head_len = VNET_HL + tso->pl_off;
-  *pl = (uint8_t *)tso->frm + tso->pl_off + tso->pl_pos;
-  *pl_len = chunk_len;
-  tso->pl_pos += chunk_len;
-  return true;
-}
-
-static bool
-tap_uso_seg_zc (TapUso *uso, uint8_t *dst_vnet, size_t *head_len,
-                uint8_t **pl, size_t *pl_len)
-{
-  if (!uso || !dst_vnet || !head_len || !pl || !pl_len)
-    return false;
-  if (uso->pl_pos >= uso->pl_len)
-    return false;
-  size_t chunk_len = uso->pl_len - uso->pl_pos;
-  if (chunk_len > uso->seg_pl)
-    chunk_len = uso->seg_pl;
-  memset (dst_vnet, 0, VNET_HL);
-  uint8_t *frm = dst_vnet + VNET_HL;
-  memcpy (frm, uso->frm, uso->pl_off);
-  uint8_t *ip = frm + uso->mac_hl;
-  uint8_t *udp = frm + uso->udp_off;
-  uint16_t udp_len = (uint16_t)(8U + chunk_len);
-  tap_u16_wr (udp + 4, udp_len);
-  if (uso->is_v6)
-    tap_u16_wr (ip + 4, udp_len);
-  else
-    {
-      tap_u16_wr (ip + 2, (uint16_t)(uso->ip_hl + udp_len));
-      ip[10] = 0;
-      ip[11] = 0;
-      tap_u16_wr (ip + 10, tap_ip4_sum (ip, uso->ip_hl));
-    }
-  tap_u16_wr (udp + 6, tap_sum_part (uso->sum_base + (uint32_t)udp_len));
-  tap_seg_vnet_csum (dst_vnet, uso->udp_off, 6);
-  *head_len = VNET_HL + uso->pl_off;
-  *pl = (uint8_t *)uso->frm + uso->pl_off + uso->pl_pos;
-  *pl_len = chunk_len;
-  uso->pl_pos += chunk_len;
-  return true;
-}
-
-static bool
-tap_vnet_gso_type (const uint8_t *vnet_frame, size_t vnet_len,
-                   uint8_t *out_gso_t)
-{
-  if (!vnet_frame || vnet_len <= VNET_HL + ETH_HLEN || !out_gso_t)
-    return false;
-  struct virtio_net_hdr vh;
-  if (!tap_vnet_hdr_load (vnet_frame, vnet_len, &vh))
-    return false;
-  uint8_t gso_t = (uint8_t)(vh.gso_type & (uint8_t)~VIRTIO_NET_HDR_GSO_ECN);
-  if (vh.gso_size == 0)
-    return false;
-  switch (gso_t)
-    {
-    case VIRTIO_NET_HDR_GSO_TCPV4:
-    case VIRTIO_NET_HDR_GSO_TCPV6:
-    case VIRTIO_NET_HDR_GSO_UDP:
-    case VIRTIO_NET_HDR_GSO_UDP_L4:
-      *out_gso_t = gso_t;
-      return true;
-    default:
-      return false;
-    }
 }
 
 static bool
@@ -2937,85 +2421,47 @@ tap_write_all (int tap_fd, const uint8_t *buf, size_t len)
 }
 
 static bool
-tap_gso_write_segments (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
-                        uint8_t gso_t)
+tap_gso_write (int fd, const uint8_t *vnet, size_t len)
 {
-  static _Thread_local uint8_t seg_buf[TAP_F_MAX + TAP_HR + TAP_TR];
-  size_t seg_len = 0;
-  if (gso_t == VIRTIO_NET_HDR_GSO_TCPV4
-      || gso_t == VIRTIO_NET_HDR_GSO_TCPV6)
-    {
-      TapTso tso;
-      if (!tap_tso_fit (vnet_frame, vnet_len, &tso))
-        return false;
-      while (tap_tso_seg (&tso, seg_buf, &seg_len))
-        {
-          if (!tap_write_all (tap_fd, seg_buf, seg_len))
-            return false;
-        }
-      return true;
-    }
-
-  TapUso uso;
-  if (!tap_uso_fit (vnet_frame, vnet_len, &uso))
+  VnetSeg seg;
+  if (!vnet_seg_parse (vnet, len, &seg) || vnet_seg_count (&seg) > BATCH_MAX)
     return false;
-  while (tap_uso_seg (&uso, seg_buf, &seg_len))
-    {
-      if (!tap_write_all (tap_fd, seg_buf, seg_len))
-        return false;
-    }
+  bool cap = seg.tcp ? tap_caps ()->tcp_gso : tap_caps ()->udp_gso;
+  if (cap && seg.pl_len > seg.seg_pl)
+    return tap_write_all (fd, vnet, len);
+  static uint8_t buf[FRAG_DATA_MAX];
+  size_t size;
+  while (tap_seg_copy (&seg, buf, &size))
+    if (!tap_write_all (fd, buf, size))
+      return false;
   return true;
 }
 
 static void
-tap_deliver_vnet (int tap_fd, const uint8_t *vnet_frame, size_t vnet_len,
-                  bool direct, bool zc)
+tap_deliver_vnet (int tap_fd, const uint8_t *vnet, size_t len, bool direct,
+                  bool zc)
 {
-  uint8_t gso_t = 0;
-  if (!tap_vnet_gso_type (vnet_frame, vnet_len, &gso_t))
+  if (!vnet_has_gso (vnet) && !direct)
     {
-      if (direct)
-        {
-          gro_fls_all (tap_fd);
-          if (!tap_write_all (tap_fd, vnet_frame, vnet_len))
-            atomic_fetch_add_explicit (&g_tap_drop_cnt, 1,
-                                       memory_order_relaxed);
-          return;
-        }
-      gro_fed (tap_fd, vnet_frame, vnet_len, zc);
+      gro_fed (tap_fd, vnet, len, zc);
       return;
     }
-
   gro_fls_all (tap_fd);
-  bool is_tcp_gso = gso_t == VIRTIO_NET_HDR_GSO_TCPV4
-                    || gso_t == VIRTIO_NET_HDR_GSO_TCPV6;
-  bool cap = is_tcp_gso ? tap_caps ()->tcp_gso : tap_caps ()->udp_gso;
-  if (cap)
-    {
-      if (!tap_write_all (tap_fd, vnet_frame, vnet_len))
-        {
-          atomic_fetch_add_explicit (&g_tap_drop_cnt, 1,
-                                     memory_order_relaxed);
-          fprintf (stderr, "loop: gso write to tap failed\n");
-        }
-      return;
-    }
-  if (!tap_gso_write_segments (tap_fd, vnet_frame, vnet_len, gso_t))
-    {
-      atomic_fetch_add_explicit (&g_tap_drop_cnt, 1, memory_order_relaxed);
-      fprintf (stderr, "loop: failed to deliver gso frame to tap\n");
-    }
+  bool ok = vnet_has_gso (vnet) ? tap_gso_write (tap_fd, vnet, len)
+                                : tap_write_all (tap_fd, vnet, len);
+  if (!ok)
+    atomic_fetch_add_explicit (&g_tap_drop_cnt, 1, memory_order_relaxed);
 }
 
 static bool
-tap_tso_seg_idx (const TapTso *tso_src, int seg_idx, uint8_t *dst_vnet,
+tap_tso_seg_idx (const VnetSeg *tso_src, int seg_idx, uint8_t *dst_vnet,
                  size_t *dst_len)
 {
   if (!tso_src || seg_idx < 0)
     return false;
-  TapTso tso = *tso_src;
+  VnetSeg tso = *tso_src;
   tso.pl_pos = (size_t)seg_idx * tso.seg_pl;
-  return tap_tso_seg (&tso, dst_vnet, dst_len);
+  return tap_seg_copy (&tso, dst_vnet, dst_len);
 }
 
 static void
@@ -3121,7 +2567,7 @@ fail_buf:
 
 static int
 tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
-                uint64_t now, const TapTso *tso, const TapTxPath *tx_path,
+                uint64_t now, const VnetSeg *tso, const TapTxPath *tx_path,
                 uint8_t frag_bufs[BATCH_MAX][UDP_PL_MAX + TAP_HR],
                 UdpMsg batch_arr[BATCH_MAX], int *bc, TapFast fast_path[256],
                 uint64_t *l_nh_ts,
@@ -3132,7 +2578,7 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       || !tx_path->is_val || tx_path->type == RT_NONE || tx_path->use_tcp)
     return 0;
   uint16_t max_vnet = tx_path->vnet_cap;
-  int seg_cnt = (int)((tso->pl_len + tso->seg_pl - 1U) / tso->seg_pl);
+  int seg_cnt = (int)vnet_seg_count (tso);
   if (seg_cnt < TAP_TSO_PAR_MIN || seg_cnt > (TAP_TSO_PAR_MAX * 2))
     return 0;
   int mid = seg_cnt / 2;
@@ -3141,7 +2587,7 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       || tail_cnt > TAP_TSO_PAR_MAX)
     return 0;
 
-  bool par_fast = max_vnet > 0 && tso->seg_pl <= max_vnet;
+  bool par_fast = VNET_HL + tso->pl_off + tso->seg_pl <= max_vnet;
   CryKey key;
   (void)cry_tx_key_get (cry_ctx,
                         MAC_IS_VAL (tx_path->tx_mac) ? tx_path->tx_mac : NULL,
@@ -3169,12 +2615,12 @@ tap_tso_tx_par (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
   pthread_cond_signal (&g_tso_par.cv);
   pthread_mutex_unlock (&g_tso_par.mtx);
 
-  TapTso tso_head = *tso;
+  VnetSeg tso_head = *tso;
   int head_cnt = 0;
   size_t tso_len = 0;
   bool head_ok = true;
   while (head_cnt < mid
-         && tap_tso_seg (&tso_head, local_bufs[head_cnt] + TAP_HR, &tso_len))
+         && tap_seg_copy (&tso_head, local_bufs[head_cnt] + TAP_HR, &tso_len))
     {
       if (par_fast)
         {
@@ -3662,12 +3108,11 @@ tap_data_tx (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
         continue;
       uint8_t *copy = tap_run->flood_frm[0] + TAP_HR;
       memcpy (copy, vnet_frame, vnet_len);
-      int bc0 = *bc;
       if (!tap_data_tx_uni (udp, cry_ctx, rt, cfg, sid, now, copy, vnet_len,
                             frag_bufs, batch_arr, bc, fast_path, l_nh_ts,
                             &path, pulse_apply, tx_ack_apply, mss_apply))
         return false;
-      if (*bc > bc0
+      if (*bc
           && !tap_batch_fls (udp, batch_arr, bc,
                              "udp: batch send failed during flood flush"))
         return false;
@@ -3762,7 +3207,8 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                 && is_tcp_syn (frame_pkt + l3_off, frame_len - l3_off);
     }
   size_t meta_len = pkt_vnet_meta_len (vnet_frame, vnet_len);
-  if (!is_tiny
+  bool relay_group = rel_f && (frame_pkt[0] & 1U);
+  if (!relay_group && !is_tiny
       && __builtin_expect (meta_len != 0
                                && vnet_len + meta_len - 1U
                                       <= (size_t)max_vnet,
@@ -3816,7 +3262,7 @@ tap_data_tx_uni (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
       size_t off = 0;
       while (off < vnet_len)
         {
-          if (!tx_path_lcl.use_tcp && *bc + 1 > 64
+          if (!tx_path_lcl.use_tcp && *bc >= BATCH_MAX
               && !tap_batch_fls (udp, batch_arr, bc,
                                  "udp: batch send failed during frag flush"))
             { cry_key_clr (&key); return false; }
@@ -3897,24 +3343,6 @@ tap_pkt_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                       true, true);
 }
 
-
-typedef bool (*TapSegFn) (void *st, uint8_t *dst_vnet, size_t *head_len,
-                          uint8_t **pl, size_t *pl_len);
-
-static bool
-tso_seg_adp (void *st, uint8_t *dst_vnet, size_t *head_len, uint8_t **pl,
-             size_t *pl_len)
-{
-  return tap_tso_seg_zc ((TapTso *)st, dst_vnet, head_len, pl, pl_len);
-}
-
-static bool
-uso_seg_adp (void *st, uint8_t *dst_vnet, size_t *head_len, uint8_t **pl,
-             size_t *pl_len)
-{
-  return tap_uso_seg_zc ((TapUso *)st, dst_vnet, head_len, pl, pl_len);
-}
-
 static bool
 tap_gso_tx_tail (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                  uint64_t now, TapRun *tap_run, const TapTxPath *tx_path,
@@ -3984,7 +3412,7 @@ tap_gso_grp_fls (Udp *udp, Cry *cry_ctx, const CryKey *key,
 
 static bool
 tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
-                 uint64_t now, TapRun *tap_run, TapSegFn seg_fn, void *seg_st,
+                 uint64_t now, TapRun *tap_run, VnetSeg *seg,
                  const TapTxPath *tx_path, bool has_tx_path,
                  const char *fls_msg)
 {
@@ -3997,7 +3425,6 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
                                                        : NULL,
                           &key);
   int seg_i = 0;
-  size_t seg_bytes = 0;
   size_t head_len = 0;
   uint8_t *pl = NULL;
   size_t pl_len = 0;
@@ -4006,8 +3433,8 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
   uint8_t *grp_pl[4];
   size_t grp_plen[4];
   int grp_cnt = 0;
-  while (seg_fn (seg_st, tap_run->uso_bufs[seg_i] + TAP_HR, &head_len, &pl,
-                 &pl_len))
+  while (vnet_seg_next (seg, tap_run->uso_bufs[seg_i] + TAP_HR, &head_len,
+                        &pl, &pl_len))
     {
       size_t seg_len = head_len + pl_len;
       if (has_tx_path && !tx_path->use_tcp && max_vnet > 0
@@ -4054,8 +3481,7 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
             }
         }
       seg_i++;
-      seg_bytes += seg_len + PKT_HDR_SZ;
-      if (seg_bytes >= 65507 || seg_i >= 32)
+      if (seg_i == TAP_TSO_PAR_MAX)
         {
           if (grp_cnt > 0
               && !tap_gso_grp_fls (udp, cry_ctx, &key, tx_path, now, grp_head,
@@ -4073,7 +3499,6 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
               return false;
             }
           seg_i = 0;
-          seg_bytes = 0;
         }
     }
   if (grp_cnt > 0
@@ -4093,6 +3518,7 @@ tap_gso_tx_segs (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, uint64_t sid,
     return false;
   return true;
 }
+
 bool
 tap_frame_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
               uint64_t sid, uint64_t now, uint8_t *vnet_frame,
@@ -4103,16 +3529,22 @@ tap_frame_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
     return false;
   if (!vnet_frame || vnet_len <= VNET_HL)
     return true;
-  TapTso tso;
-  if (tap_tso_fit (vnet_frame, vnet_len, &tso))
+  VnetSeg tso;
+  if (vnet_has_gso (vnet_frame))
     {
+      if (!vnet_seg_parse (vnet_frame, vnet_len, &tso))
+        {
+          atomic_fetch_add_explicit (&g_tap_drop_cnt, 1, memory_order_relaxed);
+          return true;
+        }
       TapTxPath tx_path;
       bool has_tx_path = tap_tx_path_fit (rt, cfg, now, vnet_frame + VNET_HL,
                                           tap_run->fast_path,
                                           &tap_run->l_nh_ts, &tx_path);
-      if (has_tx_path)
+      if (has_tx_path && tso.pl_len > tso.seg_pl)
         {
-          if (tx_path.use_tcp && (size_t)vnet_len <= (size_t)tx_path.vnet_cap)
+          if (tx_path.use_tcp && vnet_len <= tx_path.vnet_cap
+              && vnet_seg_count (&tso) <= BATCH_MAX)
             return tap_data_tx (udp, cry_ctx, rt, cfg, sid, now, vnet_frame,
                                 vnet_len, tap_run->frag_bufs,
                                 tap_run->batch_arr, &tap_run->bc,
@@ -4131,25 +3563,8 @@ tap_frame_tx (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                                     "udp: batch send failed during tso flush");
         }
       return tap_gso_tx_segs (udp, cry_ctx, rt, cfg, sid, now, tap_run,
-                              tso_seg_adp, &tso, &tx_path, has_tx_path,
+                              &tso, &tx_path, has_tx_path,
                               "udp: batch send failed during tso flush");
-    }
-  TapUso uso;
-  if (tap_uso_fit (vnet_frame, vnet_len, &uso))
-    {
-      TapTxPath tx_path;
-      bool has_tx_path = tap_tx_path_fit (rt, cfg, now, vnet_frame + VNET_HL,
-                                          tap_run->fast_path,
-                                          &tap_run->l_nh_ts, &tx_path);
-      if (has_tx_path && tx_path.use_tcp
-          && (size_t)vnet_len <= (size_t)tx_path.vnet_cap)
-        return tap_data_tx (udp, cry_ctx, rt, cfg, sid, now, vnet_frame,
-                            vnet_len, tap_run->frag_bufs, tap_run->batch_arr,
-                            &tap_run->bc, tap_run->fast_path,
-                            &tap_run->l_nh_ts, &tx_path, true, true, false);
-      return tap_gso_tx_segs (udp, cry_ctx, rt, cfg, sid, now, tap_run,
-                              uso_seg_adp, &uso, &tx_path, has_tx_path,
-                              "udp: batch send failed during uso flush");
     }
   return tap_pkt_tx (tap_fd, udp, cry_ctx, rt, cfg, sid, now, vnet_frame,
                      vnet_len, tap_run->frag_bufs, tap_run->batch_arr,
@@ -4184,7 +3599,13 @@ on_tap (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
           if (udp_w_want (udp))
             break;
           uint8_t *pl_ptr = frame_bufs[i] + TAP_HR;
-          ssize_t n = read (tap_fd, pl_ptr, TAP_F_MAX);
+          _Static_assert (TAP_F_MAX + TAP_TR > FRAG_DATA_MAX, "TAP read capacity");
+          ssize_t n = read (tap_fd, pl_ptr, FRAG_DATA_MAX + 1U);
+          if (n > (ssize_t)FRAG_DATA_MAX)
+            {
+              atomic_fetch_add_explicit (&g_tap_drop_cnt, 1, memory_order_relaxed);
+              continue;
+            }
           if (n <= 0)
             {
               if (n < 0 && (errno == EAGAIN || errno == EWOULDBLOCK))
@@ -4381,7 +3802,7 @@ on_rx_dec_pkt (LoopRxCtx *ctx, const TpSrc *tp_src, const uint8_t udp_src_ip[16]
       else if (has_src)
         {
           rel_fwd_dat (udp, cry_ctx, rt, cfg, dest_mac, pt, pt_len,
-                       (uint8_t)(hdr->hop_c - 1), ts, src_ip, src_port);
+                       (uint8_t)(hdr->hop_c - 1), ts, src_ip, src_port, ctx->fwd);
         }
       return;
     }
@@ -4784,7 +4205,10 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
 {
   static UdpRxPkt pkt_arr[BATCH_MAX];
   static UdpDecRes dec_arr[BATCH_MAX];
+  FwdBatch fwd;
+  fwd.count = 0;
   LoopRxCtx ctx = { .tap_fd = tap_fd,
+                    .fwd = &fwd,
                     .udp = udp,
                     .cry_ctx = cry_ctx,
                     .rt = rt,
@@ -4841,6 +4265,9 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
             rt->oth_drop_cnt++;
           continue;
         }
+      if (hdr->pkt_type != PT_DATA || !hdr->rel_f)
+        fwd_flush (&fwd, udp, rt, ts);
+      fwd.input = &pkt_arr[i];
       if (hdr->pkt_type == PT_IBS_CKIE)
         {
           adm_on_ckie (adm_glob (), src_ip, src_port, pt, pt_len);
@@ -4902,6 +4329,7 @@ on_udp (int tap_fd, Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
                      dec_arr[i].has_peer_mac ? dec_arr[i].peer_mac : NULL,
                      pkt_len, hdr, pt, pt_len, ts);
     }
+  fwd_flush (&fwd, udp, rt, ts);
   gro_fls_all (tap_fd);
 }
 

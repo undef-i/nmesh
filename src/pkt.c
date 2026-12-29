@@ -1,5 +1,6 @@
 #include "pkt.h"
 #include "packet.h"
+#include <linux/virtio_net.h>
 #include <stdbool.h>
 #include <stdint.h>
 #include <stdio.h>
@@ -66,12 +67,6 @@ hdr_bld (uint8_t pkt_type, uint8_t rel_f, uint8_t hop_c,
 #define VM_CSUM 1U
 #define VM_GSO 2U
 #define VM_RAW 3U
-#define VM_F_NEEDS_CSUM 1U
-#define VM_GSO_TCPV4 1U
-#define VM_GSO_TCPV6 2U
-#define VM_GSO_UDP 3U
-#define VM_GSO_UDP_L4 5U
-#define VM_GSO_ECN 0x80U
 
 static uint16_t
 le16_rd (const uint8_t *s)
@@ -117,6 +112,8 @@ eth_csum_exp (const uint8_t *eth, size_t eth_len, uint16_t *csum_start,
   size_t l4_hl;
   if (proto == 6U)
     {
+      if (l3 + ip_hl + 20U > eth_len)
+        return false;
       l4_hl = (size_t)(l4[12] >> 4) * 4U;
       if (l4_hl < 20U || l3 + ip_hl + l4_hl > eth_len)
         return false;
@@ -156,7 +153,7 @@ vnet_meta_enc (const uint8_t *vnet, size_t vnet_len,
     }
   uint16_t exp_start = 0, exp_off = 0, exp_hdr = 0;
   bool exp_ok = eth_csum_exp (eth, eth_len, &exp_start, &exp_off, &exp_hdr);
-  if (exp_ok && flags == VM_F_NEEDS_CSUM && csum_start == exp_start
+  if (exp_ok && flags == VIRTIO_NET_HDR_F_NEEDS_CSUM && csum_start == exp_start
       && csum_off == exp_off)
     {
       if (gso_t == 0 && gso_sz == 0
@@ -165,10 +162,10 @@ vnet_meta_enc (const uint8_t *vnet, size_t vnet_len,
           meta[0] = VM_CSUM;
           return 1;
         }
-      uint8_t base = (uint8_t)(gso_t & (uint8_t)~VM_GSO_ECN);
-      if ((base == VM_GSO_TCPV4 || base == VM_GSO_TCPV6
-           || base == VM_GSO_UDP || base == VM_GSO_UDP_L4)
-          && hdr_len == exp_hdr)
+      uint8_t base = gso_t & ~VIRTIO_NET_HDR_GSO_ECN;
+      if ((base == VIRTIO_NET_HDR_GSO_TCPV4 || base == VIRTIO_NET_HDR_GSO_TCPV6
+           || base == VIRTIO_NET_HDR_GSO_UDP_L4)
+          && gso_sz && hdr_len >= exp_hdr && hdr_len <= eth_len)
         {
           meta[0] = VM_GSO;
           meta[1] = gso_t;
@@ -219,7 +216,7 @@ vnet_meta_dec (const uint8_t *meta, size_t meta_avail, uint8_t *eth,
   if (!eth_csum_exp (eth, eth_len, &csum_start, &csum_off, &hdr_len))
     return false;
   memset (vh, 0, 10U);
-  vh[0] = VM_F_NEEDS_CSUM;
+  vh[0] = VIRTIO_NET_HDR_F_NEEDS_CSUM;
   if (kind == VM_GSO)
     {
       vh[1] = meta[1];

@@ -123,6 +123,8 @@ tap_writev_all (int fd, const struct iovec *iov, int iov_cnt)
     expected += iov[i].iov_len;
   if (expected <= 0)
     return false;
+  if (tap_tx_pending () && tap_tx_flush (fd))
+    return tap_tx_enqueue (iov, iov_cnt, expected);
 
   for (;;)
     {
