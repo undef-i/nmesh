@@ -2,6 +2,8 @@
 
 TARGET_NAME = nmesh
 BUILD_DIR = build
+BLST_LIB = $(BUILD_DIR)/blst/libblst.a
+RANLIB ?= ranlib
 
 
 TARGET_M := $(shell $(CC) -dumpmachine)
@@ -29,6 +31,9 @@ CFLAGS_BASE = -std=gnu11 -Wall -Wextra -pthread -Iext/uthash/src \
 		-D_GNU_SOURCE $(ARCH_CFLAGS)
 
 CFLAGS_APP = $(CFLAGS_BASE) -Isrc -Iext/blst/bindings
+ifneq ($(filter musl-gcc,$(notdir $(CC))),)
+CFLAGS_APP += -idirafter /usr/include/$(TARGET_M) -idirafter /usr/include
+endif
 CFLAGS_LIB = $(CFLAGS_BASE) -Iext/blst/bindings
 CFLAGS_DEP = -MMD -MP
 
@@ -54,11 +59,15 @@ release: $(BUILD_DIR)/release/$(TARGET_NAME)
 
 debug: $(BUILD_DIR)/debug/$(TARGET_NAME)
 
-$(BUILD_DIR)/release/$(TARGET_NAME): $(OBJS_REL)
-	$(CC) $(OBJS_REL) ext/blst/libblst.a -o $@ $(LDFLAGS_COMMON) $(LDFLAGS_RELEASE)
+$(BLST_LIB): ext/blst/build.sh ext/blst/src/server.c ext/blst/build/assembly.S
+	@mkdir -p $(@D)
+	cd $(@D) && $(abspath $<) CC="$(CC)" AR="$(AR)" RANLIB="$(RANLIB)"
 
-$(BUILD_DIR)/debug/$(TARGET_NAME): $(OBJS_DBG)
-	$(CC) $(OBJS_DBG) ext/blst/libblst.a -o $@ $(LDFLAGS_COMMON) $(LDFLAGS_DEBUG)
+$(BUILD_DIR)/release/$(TARGET_NAME): $(OBJS_REL) $(BLST_LIB)
+	$(CC) $^ -o $@ $(LDFLAGS_COMMON) $(LDFLAGS_RELEASE)
+
+$(BUILD_DIR)/debug/$(TARGET_NAME): $(OBJS_DBG) $(BLST_LIB)
+	$(CC) $^ -o $@ $(LDFLAGS_COMMON) $(LDFLAGS_DEBUG)
 
 $(BUILD_DIR)/release/src/%.o: src/%.c
 	@mkdir -p $(dir $@)

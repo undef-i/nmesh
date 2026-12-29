@@ -735,7 +735,7 @@ agh_mac (__m128i st[6], uint8_t mac[AG_MAC_SZ], uint64_t ad_len,
                     _mm_xor_si128 (_mm_xor_si128 (st[5], st[4]), st[3]));
 }
 
-__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
              size_t pt_len, const uint8_t *ad, size_t ad_len,
              const uint8_t nonce[AG_NONCE_SZ],
@@ -766,7 +766,7 @@ agh_enc_det (uint8_t *ct, uint8_t mac[AG_MAC_SZ], const uint8_t *pt,
   agh_mac (st, mac, ad_len, pt_len);
 }
 
-__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
               const uint8_t *pt, size_t pt_len, uint8_t *pt2, size_t pt2_len,
               const uint8_t nonce[AG_NONCE_SZ],
@@ -840,7 +840,7 @@ agh_enc_det2 (uint8_t *ct, uint8_t *ct2, uint8_t mac[AG_MAC_SZ],
   agh_mac (st, mac, 0, tot);
 }
 
-__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static int
+__attribute__ ((target ("aes"))) static int
 agh_dec_det (uint8_t *pt, const uint8_t *ct, size_t ct_len,
              const uint8_t mac[AG_MAC_SZ], const uint8_t *ad, size_t ad_len,
              const uint8_t nonce[AG_NONCE_SZ],
@@ -1230,7 +1230,7 @@ agh_dec2_det (uint8_t *pt[2], const uint8_t *ct[2], const size_t ct_len[2],
     }
 }
 
-__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
               const uint8_t *pt[4], const size_t pt_len[4],
               uint8_t *pt2[4], const size_t pt2_len[4],
@@ -1243,7 +1243,7 @@ agh_enc4_det (uint8_t *ct[4], uint8_t *ct2[4], uint8_t *mac[4],
                 pt2_len + 2, ad + 2, ad_len + 2, nonce + 2, key);
 }
 
-__attribute__ ((target_clones ("aes,avx", "aes", "default"))) static void
+__attribute__ ((target ("aes"))) static void
 agh_dec4_det (uint8_t *pt[4], const uint8_t *ct[4], const size_t ct_len[4],
               const uint8_t *mac[4], const uint8_t *ad[4],
               const size_t ad_len[4], const uint8_t *nonce[4],
