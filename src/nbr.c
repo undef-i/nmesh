@@ -231,18 +231,6 @@ ibs_pong_bld (Cry *s, const uint8_t our_mac[6], uint16_t our_port,
 }
 
 uint8_t *
-hp_bld (Cry *s, const uint8_t req_mac[6], const uint8_t tgt_mac[6],
-        const uint8_t dst_mac[6], uint8_t *buf, size_t *out_len)
-{
-  uint8_t payload[12];
-  memcpy (payload, req_mac, 6);
-  memcpy (payload + 6, tgt_mac, 6);
-  uint8_t hdr[PKT_CH_SZ];
-  hdr_bld (PT_HP, 0, 32, hdr);
-  return pkt_enc_to (s, dst_mac, hdr, payload, 12, buf, out_len);
-}
-
-uint8_t *
 mtu_prb_bld (Cry *s, uint32_t probe_id, uint16_t probe_mtu, size_t t_pl_len,
              const uint8_t dst_mac[6], uint8_t *buf, size_t *out_len)
 {
@@ -341,40 +329,4 @@ on_pong_kx (const uint8_t *pt, size_t pt_len)
   if (!pt || pt_len < PONG_KX_PL_SZ)
     return NULL;
   return pt + PONG_PL_SZ;
-}
-
-int
-on_hp (const uint8_t *pt, size_t pt_len, Cry *s, Udp *udp, Rt *rt,
-       const Cfg *cfg, const uint8_t o_mac[6], uint64_t sid, uint64_t ts)
-{
-  if (!pt || pt_len < 12)
-    return -1;
-  uint8_t req_mac[6], tgt_mac[6];
-  memcpy (req_mac, pt, 6);
-  memcpy (tgt_mac, pt + 6, 6);
-  if (memcmp (tgt_mac, o_mac, 6) == 0)
-    {
-      Re req_re;
-      if (rt_dir_fnd (rt, req_mac, &req_re))
-        {
-          uint8_t p_buf[UDP_PL_MAX];
-          size_t p_len;
-          ping_bld (s, o_mac, cfg->port, ts, sid, 0, p_buf, &p_len);
-          (void)tp_send_ctrl (udp, rt, cfg, req_re.ep_ip, req_re.ep_port,
-                              p_buf, p_len);
-        }
-      return 0;
-    }
-  Re tgt_re;
-  if (rt_dir_fnd (rt, tgt_mac, &tgt_re))
-    {
-      uint8_t out_buf[UDP_PL_MAX];
-      size_t out_len;
-      hp_bld (s, req_mac, tgt_mac, tgt_re.mac, out_buf, &out_len);
-      if (out_len == 0)
-        return 0;
-      (void)tp_send_ctrl (udp, rt, cfg, tgt_re.ep_ip, tgt_re.ep_port,
-                          out_buf, out_len);
-    }
-  return 0;
 }

@@ -114,12 +114,18 @@ adm_st_name (AdmSt st)
     }
 }
 
-static void
-adm_pub (Rt *rt, AdmEnt *e, uint8_t tp_mask, uint64_t ts)
+static const Re *
+adm_source (const Rt *rt, const uint8_t mac[6], const uint8_t ip[16],
+            uint16_t port)
 {
-  if (!rt || !e || !e->ep_ok)
-    return;
-  rt_ep_upd (rt, e->mac, e->ep_ip, e->ep_port, tp_mask, ts);
+  for (uint32_t idx = 0; idx < rt->cnt; idx++)
+    {
+      const Re *peer = &rt->re_arr[idx];
+      if (!peer->r2d && !memcmp (peer->mac, mac, 6)
+          && ep_eq (peer->ep_ip, peer->ep_port, ip, port))
+        return peer;
+    }
+  return NULL;
 }
 
 static void
@@ -136,7 +142,7 @@ adm_restart (Adm *a, Cry *cry, Rt *rt, Adv *adv, AdmEnt *e, uint64_t new_sid,
     }
   e->kx_cur = false;
   e->chal_ok = false;
-  e->ckie_in_ok = false;
+  e->ep_ok = false;
   if (cry)
     cry_peer_drop (cry, e->mac);
   if (rt)
@@ -155,13 +161,6 @@ adm_admit (Adm *a, Cry *cry, Rt *rt, const Cfg *cfg, AdmEnt *e,
            const uint8_t *kx, bool is_pong, bool from_tcp, uint64_t ts)
 {
   (void)a;
-  (void)cfg;
-  bool ep_switch = !e->ep_ok || !ep_eq (e->ep_ip, e->ep_port, ip, port);
-  if (e->st == ADM_ADMITTED && ep_switch)
-    e->ep_sw++;
-  memcpy (e->ep_ip, ip, 16);
-  e->ep_port = port;
-  e->ep_ok = true;
   e->cand_ok = false;
   e->st = ADM_ADMITTED;
   if (sid != 0)
@@ -179,7 +178,8 @@ adm_admit (Adm *a, Cry *cry, Rt *rt, const Cfg *cfg, AdmEnt *e,
   e->ts_seen = ts;
   if (is_pong)
     e->ts_pong = ts;
-  adm_pub (rt, e, from_tcp ? TP_MASK_TCP : TP_MASK_UDP, ts);
+  if (rt && ip && port)
+    rt_ep_upd (rt, e->mac, ip, port, from_tcp ? TP_MASK_TCP : TP_MASK_UDP, ts);
 }
 
 static void
@@ -285,55 +285,37 @@ adm_evidence (Adm *a, const Cfg *cfg, const uint8_t mac[6],
   adm_unlock (a);
 }
 
-uint64_t
-adm_tok_next (AdmEnt *e, uint64_t sys_ts, uint64_t wall_ts_v)
+Re *
+adm_on_ckie (Adm *a, Rt *rt, const uint8_t src_ip[16], uint16_t src_port,
+             const uint8_t *pl, size_t pl_len, uint64_t ts)
 {
-  bool reuse = e->tok_cur != 0 && e->tok_ts != 0 && sys_ts >= e->tok_ts
-               && (sys_ts - e->tok_ts) < RT_PRB_TMO;
-  if (reuse)
-    return e->tok_cur;
-  uint64_t t = (((uint64_t)u32_rnd () << 32) | (uint64_t)u32_rnd ());
-  if (e->tok_cur != 0)
-    e->tok_prv = e->tok_cur;
-  e->tok_cur = t;
-  e->tok_ts = sys_ts;
-  e->tok_wts = wall_ts_v;
-  return t;
-}
-
-static void
-adm_on_ckie_i (Adm *a, const uint8_t src_ip[16], uint16_t src_port,
-               const uint8_t *pl, size_t pl_len)
-{
-  if (!a || !pl || pl_len < IBS_CKIE_PL_SZ)
-    return;
-  for (uint32_t i = 0; i < a->cnt; i++)
+  if (!a || !rt || !pl || pl_len != IBS_CKIE_PL_SZ)
+    return NULL;
+  bool matched = false;
+  Re *retry = NULL;
+  for (uint32_t idx = 0; idx < rt->cnt; idx++)
     {
-      AdmEnt *e = &a->arr[i];
-      bool hit = (e->ep_ok
-                  && ep_eq (e->ep_ip, e->ep_port, src_ip, src_port))
-                 || (e->cand_ok
-                     && ep_eq (e->cand_ip, e->cand_port, src_ip, src_port))
-                 || (e->seed_port != 0
-                     && ep_eq (e->seed_ip, e->seed_port, src_ip, src_port));
-      if (!hit)
+      Re *peer = &rt->re_arr[idx];
+      if (peer->r2d || !peer->prb_udp || !peer->prb_tok || ts < peer->attempt_ts
+          || rt_ka_due (peer, ts)
+          || !ep_eq (peer->ep_ip, peer->ep_port, src_ip, src_port))
         continue;
-      memcpy (e->ckie_in, pl, IBS_CKIE_SZ);
-      e->ckie_in_ok = true;
-      memcpy (e->ckie_src_ip, src_ip, 16);
-      e->ckie_src_port = src_port;
-      return;
+      matched = true;
+      if (!peer->challenged)
+        {
+          memcpy (peer->ibs_ckie, pl, IBS_CKIE_SZ);
+          peer->ibs_ckie_ok = true;
+          peer->challenged = true;
+          if (!retry)
+            retry = peer;
+        }
     }
-  a->drop_ckie_oth++;
-}
-
-void
-adm_on_ckie (Adm *a, const uint8_t src_ip[16], uint16_t src_port,
-             const uint8_t *pl, size_t pl_len)
-{
+  if (matched)
+    return retry;
   adm_lock (a);
-  adm_on_ckie_i (a, src_ip, src_port, pl, pl_len);
+  a->drop_ckie_oth++;
   adm_unlock (a);
+  return NULL;
 }
 
 static void
@@ -421,9 +403,20 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
           return;
         }
     }
-  bool ckie_ok = false;
-  if (is_ping && !from_tcp)
+  if (!src_ip || !src_port || !rt || (!from_tcp && (!sig || !cry)))
+    return;
+  bool verified = from_tcp;
+  if (is_ping && !from_tcp && e
+      && (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT))
     {
+      const Re *peer = adm_source (rt, claimed, src_ip, src_port);
+      verified = peer && peer->state == RT_ACT;
+    }
+  bool ckie_ok = false;
+  if (is_ping && !verified)
+    {
+      if (pl_sz < IBS_PING_PL_SZ)
+        return;
       const uint8_t *ckie = pl + IBS_PING_CKIE_OFF;
       bool has_ckie = false;
       for (int i = 0; i < IBS_CKIE_SZ; i++)
@@ -446,235 +439,51 @@ adm_judge_ibs_i (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
             e->drop_ckie++;
         }
     }
-  bool tok_ok = false;
-  if (!is_ping && e)
-    tok_ok = tok != 0 && (tok == e->tok_cur || tok == e->tok_prv);
-    if (e && !is_ping && !tok_ok && tok != 0)
-      {
-        Re *are = rt_dir_ent (rt, claimed);
-        if (!are || (tok != are->prb_tok && tok != are->prb_tok_prv))
-          {
-            static const uint8_t z16[16] = { 0 };
-            are = NULL;
-            for (uint32_t i = 0; i < rt->cnt && !are; i++)
-              {
-                Re *re = &rt->re_arr[i];
-                if (re->r2d != 0 || memcmp (re->mac, z16, 6) != 0)
-                  continue;
-                if (re->ep_port != src_port
-                    || memcmp (re->ep_ip, src_ip, 16) != 0)
-                  continue;
-                if (tok == re->prb_tok || tok == re->prb_tok_prv)
-                  are = re;
-              }
-          }
-        if (are && (tok == are->prb_tok || tok == are->prb_tok_prv))
-          {
-            e->tok_cur = are->prb_tok;
-            e->tok_prv = are->prb_tok_prv;
-            e->tok_ts = are->prb_ts;
-            e->tok_wts = are->prb_wts;
-            tok_ok = true;
-          }
-      }
-  int sig_st = sig ? -1 : 1;
-  bool at_cur0 = e && (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT)
-                 && e->ep_ok
-                 && ep_eq (e->ep_ip, e->ep_port, src_ip, src_port);
-  bool need_vfy = ckie_ok || tok_ok || at_cur0;
-  bool vfy = !need_vfy;
-  if (need_vfy)
+  if (!is_ping && !rt_probe_match (rt, claimed, tok, req_ts, src_ip,
+                                   src_port, ts))
     {
-      if (sig_st < 0)
-        sig_st = ibs_verify (cry->ibs_mpk, claimed, 6, pl, pl_sz, sig)
-                     ? 1
-                     : 0;
-      vfy = sig_st == 1;
-      if (!vfy)
-        {
-          if (e)
-            e->drop_ibs++;
-          else
-            a->drop_oth++;
-          return;
-        }
+      if (e)
+        e->drop_tok++;
+      else
+        a->drop_oth++;
+      return;
     }
-  if (vfy && e && e->sid_ok && peer_sid != 0 && peer_sid != e->sid
-      && (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT))
-    adm_restart (a, cry, rt, adv, e, peer_sid, ts);
-  if (vfy && e && !e->sid_ok && peer_sid != 0)
+  if (is_ping && !verified && !ckie_ok)
     {
-      e->sid = peer_sid;
-      e->sid_ok = true;
-    }
-  if (!e)
-    {
-      if (!is_ping && tok != 0 && rt)
+      if (!e)
+        e = adm_get (a, cfg, claimed);
+      if (e)
         {
-          static const uint8_t z16[16] = { 0 };
-          bool anchor = false;
-          for (uint32_t i = 0; i < rt->cnt && !anchor; i++)
-            {
-              Re *re = &rt->re_arr[i];
-              if (re->r2d != 0 || memcmp (re->mac, z16, 6) != 0)
-                continue;
-              if (memcmp (re->ep_ip, src_ip, 16) == 0
-                  && re->ep_port == src_port
-                  && (re->prb_tok == tok || re->prb_tok_prv == tok))
-                anchor = true;
-            }
-          if (anchor)
-            {
-              if (sig_st < 0)
-                sig_st = ibs_verify (cry->ibs_mpk, claimed, 6, pl, pl_sz,
-                                     sig)
-                             ? 1
-                             : 0;
-              if (sig_st != 1)
-                {
-                  a->drop_oth++;
-                  return;
-                }
-              vfy = true;
-              e = adm_get (a, cfg, claimed);
-              if (e)
-                {
-                          adm_admit (a, cry, rt, cfg, e, src_ip, src_port,
-                             peer_sid, kx, true, from_tcp, ts);
-                  out->res = ADJ_ADMIT;
-                  return;
-                }
-            }
-        }
-      if (is_ping)
-        {
-          if (!vfy)
-            {
-              adm_chal_issue (a, cry, NULL, src_ip, src_port, out);
-              return;
-            }
-          e = adm_get (a, cfg, claimed);
-          if (!e)
-            {
-              a->drop_oth++;
-              return;
-            }
-          e->st = ADM_PROBING;
           memcpy (e->cand_ip, src_ip, 16);
           e->cand_port = src_port;
           e->cand_ok = true;
-          e->ts_seen = ts;
-          if (peer_sid != 0)
-            {
-              e->sid = peer_sid;
-              e->sid_ok = true;
-            }
-          if (ckie_ok)
-            {
-              adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid,
-                         kx, false, from_tcp, ts);
-              out->res = ADJ_ADMIT;
-            }
-          else
-            adm_chal_issue (a, cry, e, src_ip, src_port, out);
-          return;
-        }
-      if (!vfy)
-        {
-          adm_chal_issue (a, cry, NULL, src_ip, src_port, out);
-          return;
-        }
-      e = adm_get (a, cfg, claimed);
-      if (!e)
-        {
-          a->drop_oth++;
-          return;
-        }
-      e->st = ADM_PROBING;
-      memcpy (e->cand_ip, src_ip, 16);
-      e->cand_port = src_port;
-      e->cand_ok = true;
-      e->ts_seen = ts;
-      if (peer_sid != 0)
-        {
-          e->sid = peer_sid;
-          e->sid_ok = true;
+          if (e->st == ADM_UNKNOWN || e->st == ADM_DEAD)
+            e->st = ADM_PROBING;
         }
       adm_chal_issue (a, cry, e, src_ip, src_port, out);
       return;
     }
-  if (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT)
+  if (!from_tcp && !ibs_verify (cry->ibs_mpk, claimed, 6, pl, pl_sz, sig))
     {
-      bool at_cur = e->ep_ok
-                    && ep_eq (e->ep_ip, e->ep_port, src_ip, src_port);
-      if (at_cur)
-        {
-          if (!is_ping && from_tcp)
-            {
-              out->res = ADJ_ADMIT;
-              return;
-            }
-          adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid, kx,
-                     !is_ping, from_tcp, ts);
-          out->res = ADJ_ADMIT;
-          return;
-        }
-      if (!is_ping && tok_ok)
-        {
-          adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid, kx,
-                     true, from_tcp, ts);
-          out->res = ADJ_ADMIT;
-          return;
-        }
-      if (is_ping && ckie_ok)
-        {
-          adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid, kx,
-                     false, from_tcp, ts);
-          out->res = ADJ_ADMIT;
-          return;
-        }
-      if (is_ping)
-        {
-          memcpy (e->cand_ip, src_ip, 16);
-          e->cand_port = src_port;
-          e->cand_ok = true;
-          adm_chal_issue (a, cry, e, src_ip, src_port, out);
-          return;
-        }
-      e->drop_tok++;
-      return;
-    }
-  if (!is_ping)
-    {
-      if (tok_ok)
-        {
-          adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid, kx,
-                     true, from_tcp, ts);
-          out->res = ADJ_ADMIT;
-        }
+      if (e)
+        e->drop_ibs++;
       else
-        {
-          memcpy (e->cand_ip, src_ip, 16);
-          e->cand_port = src_port;
-          e->cand_ok = true;
-          e->ts_seen = ts;
-          adm_chal_issue (a, cry, e, src_ip, src_port, out);
-        }
+        a->drop_oth++;
       return;
     }
-  if (ckie_ok || from_tcp)
+  if (!e)
+    e = adm_get (a, cfg, claimed);
+  if (!e)
     {
-      adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid, kx, false,
-                 from_tcp, ts);
-      out->res = ADJ_ADMIT;
+      a->drop_oth++;
       return;
     }
-  memcpy (e->cand_ip, src_ip, 16);
-  e->cand_port = src_port;
-  e->cand_ok = true;
-  if (e->st == ADM_UNKNOWN || e->st == ADM_DEAD)
-    e->st = ADM_PROBING;
-  adm_chal_issue (a, cry, e, src_ip, src_port, out);
+  if (e->sid_ok && peer_sid && peer_sid != e->sid
+      && (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT))
+    adm_restart (a, cry, rt, adv, e, peer_sid, ts);
+  adm_admit (a, cry, rt, cfg, e, src_ip, src_port, peer_sid, kx, !is_ping,
+             from_tcp, ts);
+  out->res = ADJ_ADMIT;
 }
 
 void
@@ -693,7 +502,7 @@ adm_judge_ibs (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
 static bool
 adm_judge_aead_i (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t mac[6],
                   bool has_mac, const uint8_t src_ip[16], uint16_t src_port,
-                  uint64_t ts, AdjOut *out)
+                  uint8_t tp_mask, uint64_t ts, AdjOut *out)
 {
   memset (out, 0, sizeof (*out));
   out->res = ADJ_DROP;
@@ -727,13 +536,12 @@ adm_judge_aead_i (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t mac[6],
       e->drop_state++;
       return false;
     }
-  if (e->ep_ok && !ep_eq (e->ep_ip, e->ep_port, src_ip, src_port)
-      && src_port != 0)
+  if (rt && src_ip && src_port
+      && (!e->ep_ok || !ep_eq (e->ep_ip, e->ep_port, src_ip, src_port)))
     {
-      e->ep_sw++;
-      memcpy (e->ep_ip, src_ip, 16);
-      e->ep_port = src_port;
-      adm_pub (rt, e, TP_MASK_UDP, ts);
+      const Re *peer = adm_source (rt, mac, src_ip, src_port);
+      if (!peer || !(peer->tp_mask & tp_mask))
+        rt_ep_upd (rt, mac, src_ip, src_port, tp_mask, ts);
     }
   e->ts_adm = ts;
   if (e->st == ADM_SUSPECT)
@@ -745,11 +553,11 @@ adm_judge_aead_i (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t mac[6],
 bool
 adm_judge_aead (Adm *a, Rt *rt, const Cfg *cfg, const uint8_t mac[6],
                 bool has_mac, const uint8_t src_ip[16], uint16_t src_port,
-                uint64_t ts, AdjOut *out)
+                uint8_t tp_mask, uint64_t ts, AdjOut *out)
 {
   adm_lock (a);
   bool ok = adm_judge_aead_i (a, rt, cfg, mac, has_mac, src_ip, src_port,
-                              ts, out);
+                              tp_mask, ts, out);
   adm_unlock (a);
   return ok;
 }
@@ -763,18 +571,22 @@ adm_tick_i (Adm *a, Rt *rt, Cry *cry, Adv *adv, const Cfg *cfg, uint64_t ts)
     {
       AdmEnt *e = &a->arr[i];
       Re *re = rt_dir_ent (rt, e->mac);
-      if (e->st == ADM_ADMITTED && !e->tp_tcp && re
-          && rt_ka_dead (re, ts))
-        e->st = ADM_SUSPECT;
-      uint64_t last = e->ts_adm > e->ts_seen ? e->ts_adm : e->ts_seen;
-      bool since_dead = e->ts_dead != 0 && e->ts_seen <= e->ts_dead
-                         && e->ts_adm <= e->ts_dead;
-      if (e->st != ADM_DEAD && e->st != ADM_UNKNOWN && !e->tp_tcp
-          && !since_dead
-          && last > 0 && ts > last && (ts - last) > RT_STL_TS
-          && (e->ts_seen == 0 || (ts - e->ts_seen) > RT_STL_TS))
+      bool all_dead = re != NULL;
+      uint64_t dead_ts = 0;
+      for (uint32_t idx = 0; all_dead && idx < rt->cnt; idx++)
+        {
+          const Re *peer = &rt->re_arr[idx];
+          if (peer->r2d || memcmp (peer->mac, e->mac, 6))
+            continue;
+          all_dead = peer->state == RT_DED;
+          if (dead_ts < peer->pnd_ts)
+            dead_ts = peer->pnd_ts;
+        }
+      if (all_dead && (e->st == ADM_ADMITTED || e->st == ADM_SUSPECT)
+          && !e->tp_tcp && e->ts_adm < dead_ts)
         {
           e->st = ADM_DEAD;
+          e->ep_ok = false;
           e->ts_dead = ts;
           e->kx_cur = false;
           e->chal_ok = false;
@@ -790,53 +602,6 @@ adm_tick_i (Adm *a, Rt *rt, Cry *cry, Adv *adv, const Cfg *cfg, uint64_t ts)
           e->cand_port = e->seed_port;
           e->cand_ok = e->seed_port != 0;
           e->ts_dead = 0;
-        }
-      if (e->tp_tcp && e->ep_ok)
-        rt_rx_ack (rt, e->ep_ip, e->ep_port, ts);
-      if (re)
-        {
-          RtSt want = RT_DED;
-          if (e->st == ADM_ADMITTED)
-            want = RT_ACT;
-          else if (e->st == ADM_SUSPECT || e->st == ADM_PROBING
-                   || e->st == ADM_UNKNOWN)
-            want = RT_PND;
-          if (e->st != ADM_DEAD && re->state != want)
-            re->state = want;
-          if ((e->st == ADM_ADMITTED || e->st == ADM_SUSPECT)
-              && e->ts_adm > re->rx_ts)
-            re->rx_ts = e->ts_adm;
-          if (e->tok_cur != 0)
-            {
-              re->prb_tok = e->tok_cur;
-              re->prb_tok_prv = e->tok_prv;
-              re->prb_ts = e->tok_ts;
-              re->prb_wts = e->tok_wts;
-            }
-          if (!e->ckie_in_ok)
-            {
-              for (uint32_t j = 0; j < rt->cnt && !e->ckie_in_ok; j++)
-                {
-                  Re *zr = &rt->re_arr[j];
-                  if (zr->r2d != 0 || !zr->ibs_ckie_ok)
-                    continue;
-                  if ((e->ep_ok
-                       && ep_eq (e->ep_ip, e->ep_port, zr->ep_ip,
-                                 zr->ep_port))
-                      || (e->cand_ok
-                          && ep_eq (e->cand_ip, e->cand_port, zr->ep_ip,
-                                    zr->ep_port))
-                      || ep_eq (e->seed_ip, e->seed_port, zr->ep_ip,
-                                zr->ep_port))
-                    {
-                      memcpy (e->ckie_in, zr->ibs_ckie, IBS_CKIE_SZ);
-                      e->ckie_in_ok = true;
-                      memcpy (e->ckie_src_ip, zr->ep_ip, 16);
-                      e->ckie_src_port = zr->ep_port;
-                      zr->ibs_ckie_ok = false;
-                    }
-                }
-            }
         }
     }
   for (uint32_t i = 0; i < a->cnt;)

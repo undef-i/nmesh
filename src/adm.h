@@ -38,16 +38,8 @@ typedef struct
   bool tp_tcp;
   bool is_static;
   bool p2p_ok;
-  uint8_t ckie_in[IBS_CKIE_SZ];
-  bool ckie_in_ok;
-  uint8_t ckie_src_ip[16];
-  uint16_t ckie_src_port;
   bool chal_ok;
   uint64_t chal_buck;
-  uint64_t tok_cur;
-  uint64_t tok_prv;
-  uint64_t tok_ts;
-  uint64_t tok_wts;
   uint64_t ts_adm;
   uint64_t ts_pong;
   uint64_t ts_seen;
@@ -103,14 +95,13 @@ void adm_judge_ibs (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
 bool adm_judge_aead (Adm *a, Rt *rt, const Cfg *cfg,
                      const uint8_t mac[6], bool has_mac,
                      const uint8_t src_ip[16], uint16_t src_port,
-                     uint64_t ts, AdjOut *out);
-void adm_on_ckie (Adm *a, const uint8_t src_ip[16], uint16_t src_port,
-                  const uint8_t *pl, size_t pl_len);
+                     uint8_t tp_mask, uint64_t ts, AdjOut *out);
+Re *adm_on_ckie (Adm *a, Rt *rt, const uint8_t src_ip[16], uint16_t src_port,
+                  const uint8_t *pl, size_t pl_len, uint64_t ts);
 void adm_tcp_auth (Adm *a, Cry *cry, Rt *rt, Adv *adv, const Cfg *cfg,
                    const uint8_t mac[6], const uint8_t ip[16],
                    uint16_t port, uint64_t sid, uint64_t ts);
 void adm_tcp_close (Adm *a, const uint8_t mac[6]);
 void adm_evidence (Adm *a, const Cfg *cfg, const uint8_t mac[6],
                    const uint8_t ip[16], uint16_t port);
-uint64_t adm_tok_next (AdmEnt *e, uint64_t sys_ts, uint64_t wall_ts_v);
 const char *adm_st_name (AdmSt st);

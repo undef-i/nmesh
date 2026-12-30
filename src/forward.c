@@ -155,22 +155,6 @@ fwd_send_frag (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
   return true;
 }
 
-static void
-fwd_hop_pulse (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
-               const uint8_t dest_mac[6], const FwdPath *fp)
-{
-  if (fp->dec.type != RT_REL || !cfg->p2p)
-    return;
-  if (tx_path_use_tcp (rt, cfg, fp->dec.rel.relay_ip, fp->dec.rel.relay_port))
-    return;
-  static uint8_t hp_buf[UDP_PL_MAX];
-  size_t hp_len = 0;
-  hp_bld (cry_ctx, cfg->mac, dest_mac, fp->dec.rel.relay_mac, hp_buf,
-          &hp_len);
-  (void)tp_send_ctrl (udp, rt, cfg, fp->dec.rel.relay_ip, fp->dec.rel.relay_port,
-                      hp_buf, hp_len);
-}
-
 static bool
 fwd_seal (FwdBatch *batch, const CryKey *key)
 {
@@ -336,7 +320,6 @@ rel_fwd_dat (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
           off += chunk_len;
         }
     }
-  fwd_hop_pulse (udp, cry_ctx, rt, cfg, dest_mac, &fp);
   return true;
 }
 
@@ -381,6 +364,5 @@ relay_fwd_frag (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg,
         return false;
       sub_off += sub_len;
     }
-  fwd_hop_pulse (udp, cry_ctx, rt, cfg, dest_mac, &fp);
   return true;
 }

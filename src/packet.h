@@ -9,9 +9,8 @@
 #define PT_DATA 0
 #define PT_PING 1
 #define PT_PONG 2
-#define PT_ADV_UPD 14
-#define PT_ADV_ACK 15
-#define PT_HP 4
+#define PT_LSA 19
+#define PT_LSA_ACK 20
 #define PT_FRAG 7
 #define PT_MTU_PRB 8
 #define PT_MTU_ACK 9
@@ -57,24 +56,6 @@ typedef struct __attribute__ ((packed))
 #define FRAG_OFF_UNIT 8U
 #define FRAG_DATA_MAX 65535U
 
-#define ADV_PATH_MAX 32U
-
-typedef struct __attribute__ ((packed))
-{
-  uint8_t mac[6];
-  uint8_t ep_ip[16];
-  uint16_t ep_port;
-  uint8_t flags;
-  uint8_t state;
-  uint16_t mtu;
-  int32_t adv_m;
-  uint8_t adv_loss;
-  uint8_t nhop_mac[6];
-  uint64_t ver;
-  uint8_t path_len;
-  uint64_t path[ADV_PATH_MAX];
-} AdvEnt;
-
 typedef struct __attribute__ ((packed))
 {
   uint32_t mid;
@@ -104,14 +85,7 @@ frag_vnet_len_max (size_t chunk_max)
   return FRAG_DATA_MAX;
 }
 
-#define ADV_CORE_SZ 47U
-#define ADV_F_SEL_DIR 0x01U
-#define ADV_F_NO_DIR 0x02U
-#define ADV_F_TP_UDP 0x04U
-#define ADV_F_TP_TCP 0x08U
 _Static_assert (sizeof (PktHdr) == 3, "PktHdr size");
-_Static_assert (sizeof (AdvEnt)
-                == ADV_CORE_SZ + 1U + 8U * ADV_PATH_MAX, "AdvEnt size");
 _Static_assert (sizeof (FragHdr) == 6, "FragHdr size");
 _Static_assert (sizeof (ProbeHdr) == 6, "ProbeHdr size");
 _Static_assert (sizeof (StatHdr) == 20, "StatHdr size");
