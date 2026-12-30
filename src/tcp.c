@@ -108,7 +108,7 @@ tp_inbound_static_ok (const Rt *rt, const uint8_t peer_mac[6],
   for (uint32_t i = 0; i < rt->cnt; i++)
     {
       const Re *re = &rt->re_arr[i];
-      if (re->state == RT_DED || re->r2d != 0 || !re->is_static)
+      if (re->r2d != 0 || !re->is_static)
         continue;
       if (memcmp (re->mac, peer_mac, 6) != 0)
         continue;
@@ -2104,7 +2104,7 @@ tp_probe_allow (const Rt *rt, const Cfg *cfg, const uint8_t ip[16],
   for (uint32_t i = 0; i < rt->cnt; i++)
     {
       const Re *re = &rt->re_arr[i];
-      if (re->r2d != 0 || re->state == RT_DED || !re->is_static)
+      if (re->r2d != 0 || !re->is_static)
         continue;
       if (memcmp (re->ep_ip, ip, 16) != 0 || re->ep_port != port)
         continue;
@@ -2661,7 +2661,7 @@ tp_rt_tick (TpRt *tp, Rt *rt, const Cfg *cfg)
           uint32_t rtt_ms = 0;
           if (tp_conn_rtt_ms_get (conn, &rtt_ms))
             rt_rtt_upd (rt, conn->peer_mac, conn->route_ip, conn->route_port,
-                        rtt_ms, 0, false, now, false);
+                        rtt_ms, now);
         }
       if (conn->st == TP_ST_CONNECTING && now > conn->ts
           && (now - conn->ts) > TP_CONN_TMO)

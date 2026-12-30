@@ -12,13 +12,17 @@
 _Static_assert (FRAG_OFF_MASK * FRAG_OFF_UNIT >= TAP_F_MAX,
                 "fragment offset space must cover the largest frame");
 #define EV_MAX 10
-#define ID_TAP 1
-#define ID_UDP 2
-#define ID_TMR 3
-#define ID_STD 4
-#define ID_CFG 5
-#define ID_TAP_NOTE 6
-#define ID_TAP_TX 7
+enum
+{
+  ID_TAP = 1,
+  ID_UDP,
+  ID_TMR,
+  ID_STD,
+  ID_CFG,
+  ID_TAP_NOTE,
+  ID_TAP_TX,
+  ID_TCP_LISTEN
+};
 #define TICK_INTV 1
 #define UPD_TK 30
 extern uint32_t g_frag_mid;
@@ -37,7 +41,7 @@ fmt_mac (char *buf, size_t cap, const uint8_t mac[6])
             mac[2], mac[3], mac[4], mac[5]);
 }
 
-static inline int32_t
+static inline int64_t
 re_m (const Re *re)
 {
   return re->rt_m;

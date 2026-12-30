@@ -11,7 +11,6 @@ typedef struct Adv Adv;
 #include <stdint.h>
 #include <pthread.h>
 
-#define TP_EV_LISTEN 7ULL
 #define TP_EV_CONN_BASE (1ULL << 32)
 #define TP_IDX_INV UINT32_MAX
 #define TP_CONN_CAP_INIT 512U
