@@ -10,8 +10,7 @@
 #include <stdlib.h>
 #include <string.h>
 #include <time.h>
-#define RT_SRC_GC_HL 18ULL
-#define RT_SRC_GC_TS (RT_HL_INTV * RT_SRC_GC_HL)
+#define RT_SRC_GC_TS RT_GHS_TS
 #define RT_PRB_PACE 1000ULL
 #define RT_MTU_HLD 600000ULL
 #define RT_METRIC_SLOT_INV 0ULL
@@ -232,22 +231,6 @@ re_dir_activate (Re *re, uint64_t sys_ts)
   return !was_act;
 }
 
-static bool
-re_dir_activate_seen (Re *re, uint64_t sys_ts)
-{
-  uint64_t pong_ts = re->pong_ts;
-  bool was = re_dir_activate (re, sys_ts);
-  re->pong_ts = pong_ts;
-  return was;
-}
-
-static void
-re_rx_ack (Re *re, uint64_t sys_ts)
-{
-  re_rx_note (re, sys_ts);
-  (void)re_dir_activate (re, sys_ts);
-}
-
 /* RFC 6298 in scaled form: srtt x8, rttvar x4, RTO = SRTT + 4 * RTTVAR. */
 static void
 re_rto_upd (Re *re, uint32_t rtt_ms)
@@ -273,60 +256,31 @@ re_rto_upd (Re *re, uint32_t rtt_ms)
   re->rto = rto;
 }
 
-static uint64_t
-ka_rto (const Re *re)
-{
-  return re->rto ? re->rto : RTO_INIT;
-}
-
 bool
 rt_ka_dead (const Re *re, uint64_t sys_ts)
 {
-  if (!re || re->r2d != 0 || re->rx_ts == 0 || sys_ts <= re->rx_ts)
-    return false;
-  if (re->prb_ts <= re->rx_ts)
-    return false;
-  return (sys_ts - re->rx_ts) >= (RT_KA_INTV + 4ULL * ka_rto (re));
+  return re && re->attempts >= RT_KA_MISSES && rt_ka_due (re, sys_ts);
 }
 
 bool
 rt_ka_due (const Re *re, uint64_t sys_ts)
 {
-  if (!re || re->r2d != 0 || re->rx_ts == 0 || sys_ts < re->rx_ts)
-    return false;
-  if ((sys_ts - re->rx_ts) < RT_KA_INTV)
-    return false;
-  if (rt_ka_dead (re, sys_ts))
-    return false;
-  if (re->prb_ts <= re->rx_ts)
-    return true;
-  if (sys_ts < re->prb_ts)
-    return false;
-  return (sys_ts - re->prb_ts) >= ka_rto (re);
+  return re && !re->r2d && (!re->attempted
+         || (sys_ts >= re->attempt_ts && sys_ts - re->attempt_ts >= RT_PRB_INTV));
 }
 
-static int32_t
+int64_t
+rt_cost (int64_t delay, uint32_t loss)
+{
+  if (delay == RT_F_INF)
+    return RT_F_INF;
+  return delay >= RT_F_INF - loss ? RT_F_INF - 1 : delay + loss;
+}
+
+static int64_t
 pth_m (const Pth *pth)
 {
-  return pth->rt_m;
-}
-
-static int32_t
-pth_rel_tot_m (RtMap *map, const Pth *p)
-{
-  RtMap *nh = NULL;
-  HASH_FIND (hh, map, p->nhop_mac, 6, nh);
-  if (!nh || !nh->sel_dir_pth)
-    return RT_F_INF;
-  int32_t n2r = pth_m (nh->sel_dir_pth);
-  if (n2r == RT_F_INF || p->rt_m == RT_F_INF)
-    return RT_F_INF;
-  int64_t tot64 = (int64_t)n2r + (int64_t)p->rt_m;
-  if (tot64 >= RT_F_INF)
-    return RT_F_INF - 1;
-  if (tot64 <= -RT_F_INF)
-    return -RT_F_INF + 1;
-  return (int32_t)tot64;
+  return pth->r2d ? pth->rt_m : rt_cost (pth->rt_m, pth->loss_pct);
 }
 
 static bool
@@ -339,6 +293,15 @@ pth_loss_pct_get (const Pth *pth, uint32_t *out_pct)
 }
 
 static bool
+pth_dir_improves (const Pth *cand, const Pth *current)
+{
+  uint32_t cand_margin = cand->rttvar ? cand->rttvar : 1;
+  uint32_t cur_margin = current->rttvar ? current->rttvar : 1;
+  return (__int128)pth_m (cand) + cand_margin
+         < (__int128)pth_m (current) - cur_margin;
+}
+
+static bool
 pth_dir_btr (const Pth *cand, const Pth *best)
 {
   if (!cand)
@@ -346,8 +309,8 @@ pth_dir_btr (const Pth *cand, const Pth *best)
   if (!best)
     return true;
 
-  int32_t cand_m = pth_m (cand);
-  int32_t best_m = pth_m (best);
+  int64_t cand_m = pth_m (cand);
+  int64_t best_m = pth_m (best);
   if (cand_m != best_m)
     return cand_m < best_m;
 
@@ -394,7 +357,9 @@ re_loss_upd (Re *re, uint64_t sys_ts)
       tx += re->prb_win_tx[i];
       rx += re->prb_win_rx[i];
     }
-  if (tx == 0 || rx > tx)
+  re->loss_samples = rx <= tx ? tx : 0;
+  re->loss_misses = rx <= tx ? tx - rx : 0;
+  if (!re->loss_samples)
     {
       re->loss_ok = false;
       re->loss_pct = 0;
@@ -424,9 +389,18 @@ prb_win_note (Re *re, uint64_t slot_ts, bool is_tx)
 void
 rt_prb_tx_note (Re *re, uint64_t sys_ts)
 {
-  if (!re || sys_ts == 0)
+  if (!rt_ka_due (re, sys_ts))
     return;
-  prb_win_note (re, sys_ts, true);
+  if (re->prb_tok && !re->challenged && re->state == RT_ACT)
+    prb_win_note (re, re->attempt_ts, true);
+  re->challenged = false;
+  re->prb_udp = false;
+  re->prb_retry_ts = re->prb_retry_wts = re->prb_retry_tok = 0;
+  re->prb_tok = re->prb_wts = 0;
+  re->attempted = true;
+  re->attempt_ts = sys_ts;
+  if (re->attempts < RT_KA_MISSES)
+    re->attempts++;
   re_loss_upd (re, sys_ts);
 }
 
@@ -439,6 +413,14 @@ re_metric_win_clear (Re *re)
   memset (re->rtt_win_min, 0, sizeof (re->rtt_win_min));
   memset (re->fwd_win_id, 0, sizeof (re->fwd_win_id));
   memset (re->fwd_win_min, 0, sizeof (re->fwd_win_min));
+  memset (re->prb_win_id, 0, sizeof (re->prb_win_id));
+  re->selected = false;
+  re->srtt = re->rttvar = 0;
+  re->rto = RTO_INIT;
+  re->sm_m = RT_M_INF;
+  re->loss_samples = re->loss_misses = 0;
+  re->loss_pct = 0;
+  re->loss_ok = false;
 }
 
 static void
@@ -501,7 +483,7 @@ re_fwd_win_add (Re *re, int64_t fwd_obs, uint64_t sys_ts)
     re->fwd_win_min[idx] = fwd_obs;
 }
 
-static int32_t
+static int64_t
 re_fwd_win_cur (const Re *re, uint64_t sys_ts)
 {
   if (!re || sys_ts == 0)
@@ -520,13 +502,7 @@ re_fwd_win_cur (const Re *re, uint64_t sys_ts)
           seen = true;
         }
     }
-  if (!seen)
-    return RT_F_INF;
-  if (best >= RT_F_INF)
-    return RT_F_INF - 1;
-  if (best <= -RT_F_INF)
-    return -RT_F_INF + 1;
-  return (int32_t)best;
+  return seen ? best : RT_F_INF;
 }
 
 static bool
@@ -535,11 +511,11 @@ re_metric_refresh (Re *re, uint64_t sys_ts)
   if (!re || re->r2d != 0 || sys_ts == 0)
     return false;
   uint32_t old_sm = re->sm_m;
-  int32_t old_rt = re->rt_m;
+  int64_t old_rt = re->rt_m;
   uint32_t sm = re_rtt_win_cur (re, sys_ts);
   if (sm != RT_M_INF)
     re->sm_m = sm;
-  int32_t fm = re_fwd_win_cur (re, sys_ts);
+  int64_t fm = re_fwd_win_cur (re, sys_ts);
   if (fm != RT_F_INF)
     re->rt_m = fm;
   return re->sm_m != old_sm || re->rt_m != old_rt;
@@ -556,15 +532,6 @@ re_rtt_min_apply (Re *re, uint32_t rtt_ms, int64_t fwd_obs, bool has_fwd,
     re_fwd_win_add (re, fwd_obs, sys_ts);
   re_metric_refresh (re, sys_ts);
 }
-
-bool
-rt_fwd_unp (const Re *re, uint64_t sys_ts)
-{
-  if (!re || re->r2d != 0)
-    return false;
-  return re_fwd_win_cur (re, sys_ts) >= RT_F_INF;
-}
-
 
 static bool
 mac_is_z (const uint8_t mac[6])
@@ -693,7 +660,6 @@ rt_cpy (Rt *dst, const Rt *src)
   snap.adv_tx_cnt = src->adv_tx_cnt;
   snap.ping_tx_cnt = src->ping_tx_cnt;
   snap.pong_tx_cnt = src->pong_tx_cnt;
-  snap.hp_tx_cnt = src->hp_tx_cnt;
   snap.ctrl_tx_b = src->ctrl_tx_b;
   snap.ctrl_rx_b = src->ctrl_rx_b;
   snap.ctrl_last_ts = src->ctrl_last_ts;
@@ -739,8 +705,6 @@ re_to_pth (const Re *re, Pth *pth)
   pth->ep_port = re->ep_port;
   pth->ver = re->ver;
   pth->sid = re->sid;
-  pth->adv_m = re->adv_m;
-  pth->adv_loss = re->adv_loss;
   pth->rt_m = re->rt_m;
   memcpy (pth->nhop_mac, re->nhop_mac, 6);
   pth->state = re->state;
@@ -754,8 +718,7 @@ re_to_pth (const Re *re, Pth *pth)
   pth->rto = re->rto;
   pth->sm_m = re->sm_m;
   pth->r2d = re->r2d;
-  pth->path_len = re->path_len;
-  memcpy (pth->path, re->path, sizeof (pth->path));
+  memcpy (pth->parent, re->parent, 6);
   pth->mtu_lkg = re->mtu_lkg;
   pth->mtu_ukb = re->mtu_ukb;
   pth->peer_rev_mtu = re->peer_rev_mtu;
@@ -775,7 +738,6 @@ re_to_pth (const Re *re, Pth *pth)
   pth->loss_pct = re->loss_pct;
   pth->loss_ok = re->loss_ok;
   pth->pnd_ts = re->pnd_ts;
-  pth->hp_ts = re->hp_ts;
   pth->dat_ts = re->dat_ts;
 }
 
@@ -809,56 +771,45 @@ rt_map_rbd (Rt *t)
       pth->next = rtm->paths;
       rtm->paths = pth;
 
-      if (pth->r2d == 0 && pth->state == RT_ACT)
-        {
-          if (pth_dir_btr (pth, rtm->sel_dir_pth))
-            rtm->sel_dir_pth = pth;
-        }
+      if (re->selected && !pth->r2d && pth->state == RT_ACT
+          && pth->rt_m != RT_F_INF)
+        rtm->sel_dir_pth = pth;
     }
 
   RtMap *rtm, *tmp;
   HASH_ITER (hh, n_map, rtm, tmp)
   {
-    int dir_act_cnt = 0;
-    int32_t best_rel_m = RT_F_INF;
-    for (Pth *p = rtm->paths; p; p = p->next)
-      {
-        if (p->r2d == 0 && p->state == RT_ACT)
-          dir_act_cnt++;
-        if (p->state != RT_ACT)
-          continue;
+    Pth *current = rtm->sel_dir_pth;
+    Pth *best = NULL;
+    for (Pth *path = rtm->paths; path; path = path->next)
+      if (!path->r2d && path->state == RT_ACT && path->rt_m != RT_F_INF
+          && (!current || pth_dir_improves (path, current))
+          && pth_dir_btr (path, best))
+        best = path;
+    if (best)
+      rtm->sel_dir_pth = best;
+  }
 
-        if (p->r2d > 0)
-          {
-            if (memcmp (p->nhop_mac, t->our_mac, 6) == 0)
-              continue;
-
-            int32_t tot = pth_rel_tot_m (n_map, p);
-            if (tot == RT_F_INF)
-              continue;
-
-            if (!rtm->sel_rel_pth || tot < best_rel_m
-                || (tot == best_rel_m
-                    && p->adv_m < rtm->sel_rel_pth->adv_m))
-              {
-                rtm->sel_rel_pth = p;
-                best_rel_m = tot;
-              }
-          }
-      }
-
-    for (Pth *p = rtm->paths; p; p = p->next)
-      {
-        if (p->r2d == 0 && p->state == RT_PND)
-          {
-            rtm->has_pnd_dir = true;
-            break;
-          }
-      }
+  HASH_ITER (hh, n_map, rtm, tmp)
+  {
+    for (Pth *path = rtm->paths; path; path = path->next)
+      if (path->r2d && path->state == RT_ACT)
+        {
+          RtMap *next = NULL;
+          HASH_FIND (hh, n_map, path->nhop_mac, 6, next);
+          if (next && next->sel_dir_pth && pth_m (next->sel_dir_pth) < RT_F_INF)
+            rtm->sel_rel_pth = path;
+        }
   }
 
   rt_map_fre (t, t->map);
   t->map = n_map;
+  for (uint32_t idx = 0; t->map && idx < t->cnt; idx++)
+    {
+      Re *peer = &t->re_arr[idx];
+      if (!peer->r2d && peer->state == RT_ACT)
+        peer->selected = rt_dir_is_sel (t, peer);
+    }
 }
 
 static void
@@ -886,15 +837,6 @@ pth_is_re (const Pth *pth, const Re *re)
          && pth->ep_port == re->ep_port && pth->r2d == re->r2d;
 }
 
-static bool
-pth_rel_is_re (const Pth *pth, const Re *re)
-{
-  return pth && re && pth->r2d != 0 && re->r2d != 0
-         && memcmp (pth->ep_ip, re->ep_ip, 16) == 0
-         && pth->ep_port == re->ep_port
-         && memcmp (pth->nhop_mac, re->nhop_mac, 6) == 0;
-}
-
 bool
 rt_dir_is_sel (Rt *t, const Re *re)
 {
@@ -908,19 +850,6 @@ rt_dir_is_sel (Rt *t, const Re *re)
   if (!rtm || !rtm->sel_dir_pth)
     return false;
   return pth_is_re (rtm->sel_dir_pth, re);
-}
-
-bool
-rt_rel_is_sel (Rt *t, const Re *re)
-{
-  if (!t || !re || re->r2d == 0 || mac_is_z (re->mac))
-    return false;
-  rt_map_ens (t);
-  RtMap *rtm = NULL;
-  HASH_FIND (hh, t->map, re->mac, 6, rtm);
-  if (!rtm || !rtm->sel_rel_pth)
-    return false;
-  return pth_rel_is_re (rtm->sel_rel_pth, re);
 }
 
 RtMap *
@@ -999,100 +928,6 @@ src_fnd_c (const Rt *t, const uint8_t mac[6])
   return NULL;
 }
 
-static void
-rt_zero_ep_rm (Rt *t, const uint8_t ip[16], uint16_t port, bool match_port)
-{
-  static const uint8_t z_mac[6] = { 0 };
-  uint32_t wr_idx = 0;
-  for (uint32_t rd_idx = 0; rd_idx < t->cnt; rd_idx++)
-    {
-      Re *re = &t->re_arr[rd_idx];
-      bool is_rm = (re->r2d == 0) && (memcmp (re->mac, z_mac, 6) == 0)
-                   && (memcmp (re->ep_ip, ip, 16) == 0)
-                   && (!match_port || (re->ep_port == port));
-      if (!is_rm)
-        {
-          if (wr_idx != rd_idx)
-            t->re_arr[wr_idx] = t->re_arr[rd_idx];
-          wr_idx++;
-        }
-    }
-  t->cnt = wr_idx;
-}
-
-static void
-rt_dir_ep_rm_same_ip (Rt *t, const uint8_t mac[6], const uint8_t ip[16],
-                      uint16_t port)
-{
-  uint32_t wr_idx = 0;
-  for (uint32_t rd_idx = 0; rd_idx < t->cnt; rd_idx++)
-    {
-      Re *re = &t->re_arr[rd_idx];
-      bool is_same
-          = (re->r2d == 0) && !mac_is_z (re->mac)
-            && (memcmp (re->mac, mac, 6) == 0)
-            && (memcmp (re->ep_ip, ip, 16) == 0) && (re->ep_port != port);
-      if (!is_same)
-        {
-          if (wr_idx != rd_idx)
-            t->re_arr[wr_idx] = t->re_arr[rd_idx];
-          wr_idx++;
-        }
-    }
-  t->cnt = wr_idx;
-}
-
-static Re *
-rt_dir_ep_roam_pick (Rt *t, const uint8_t mac[6], const uint8_t ip[16],
-                     uint16_t n_port)
-{
-  Re *best = NULL;
-  uint64_t best_seen = 0;
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      Re *re = &t->re_arr[i];
-      if (re->r2d != 0 || mac_is_z (re->mac))
-        continue;
-      if (memcmp (re->mac, mac, 6) != 0)
-        continue;
-      if (memcmp (re->ep_ip, ip, 16) != 0)
-        continue;
-      if (re->ep_port == n_port)
-        continue;
-      uint64_t seen = re->rx_ts;
-      if (re->pong_ts > seen)
-        seen = re->pong_ts;
-      bool cand_act = re->state == RT_ACT;
-      bool best_act = best && best->state == RT_ACT;
-      if (!best || (cand_act && !best_act)
-          || (cand_act == best_act && seen > best_seen))
-        {
-          best = re;
-          best_seen = seen;
-        }
-    }
-  return best;
-}
-
-static bool
-rt_dir_has_other_ep (const Rt *t, const uint8_t mac[6], const uint8_t ip[16],
-                     uint16_t port)
-{
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      const Re *re = &t->re_arr[i];
-      if (re->r2d != 0 || mac_is_z (re->mac))
-        continue;
-      if (re->state == RT_DED)
-        continue;
-      if (memcmp (re->mac, mac, 6) != 0)
-        continue;
-      if (memcmp (re->ep_ip, ip, 16) == 0 && re->ep_port == port)
-        continue;
-      return true;
-    }
-  return false;
-}
 
 void
 pp_init (PPool *p)
@@ -1260,179 +1095,59 @@ rt_mtu_probe_set (Rt *t, bool is_on)
     rt_adv_dirty_set (t);
 }
 
-static RtSt
-rt_nhop_st (const Rt *t, const uint8_t nhop_mac[6])
+bool
+rt_spf_begin (Rt *rt, uint32_t count)
 {
-  if (mac_is_z (nhop_mac) || memcmp (nhop_mac, t->our_mac, 6) == 0)
-    return RT_ACT;
-  RtSt best = RT_DED;
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      const Re *nh = &t->re_arr[i];
-      if (nh->r2d != 0 || memcmp (nh->mac, nhop_mac, 6) != 0)
-        continue;
-      if (nh->state == RT_ACT)
-        return RT_ACT;
-      if (nh->state == RT_PND)
-        best = RT_PND;
-    }
-  return best;
-}
-
-static bool
-rt_nhop_proof_ok (const Rt *t, const uint8_t nhop_mac[6])
-{
-  return rt_nhop_st (t, nhop_mac) == RT_ACT;
+  if (count > UINT32_MAX - rt->cnt || !rt_cap_chk (rt, count))
+    return false;
+  uint32_t keep = 0;
+  for (uint32_t idx = 0; idx < rt->cnt; idx++)
+    if (!rt->re_arr[idx].r2d)
+      {
+        if (keep != idx)
+          rt->re_arr[keep] = rt->re_arr[idx];
+        keep++;
+      }
+  rt->cnt = keep;
+  rt_map_mark (rt);
+  return true;
 }
 
 void
-rt_upd (Rt *t, const Re *re, uint64_t sys_ts)
+rt_upd (Rt *rt, const Re *entry, uint64_t now)
 {
-  bool is_zero = mac_is_z (re->mac);
-  bool is_loc_inj = false;
-  bool is_rel = (re->r2d > 0);
-  if (!is_zero && !MAC_IS_VAL (re->mac))
+  bool zero = mac_is_z (entry->mac);
+  bool local = !zero && !memcmp (entry->mac, rt->our_mac, 6);
+  if (entry->r2d || (!zero && !MAC_IS_VAL (entry->mac))
+      || !rt_direct_ep_ip_ok (entry->ep_ip))
     return;
-  if (!is_zero && memcmp (re->mac, t->our_mac, 6) == 0)
+  for (uint32_t idx = 0; idx < rt->cnt; idx++)
     {
-      is_loc_inj = (re->r2d == 0)
-                   && (re->rt_m == 0 || re->adv_m == 0 || re->is_static);
-      if (!is_loc_inj)
-        return;
-    }
-  if (!is_rel && !rt_direct_ep_ip_ok (re->ep_ip))
-    return;
-  bool is_dir_obs = !is_zero && !is_rel && !is_loc_inj;
-  bool rel_proof_ok = !is_rel || rt_nhop_proof_ok (t, re->nhop_mac);
-  if (!is_zero && !is_rel)
-    {
-      Re *roam = rt_dir_ep_roam_pick (t, re->mac, re->ep_ip, re->ep_port);
-      if (roam)
-        roam->ep_port = re->ep_port;
-      rt_zero_ep_rm (t, re->ep_ip, re->ep_port, false);
-      rt_dir_ep_rm_same_ip (t, re->mac, re->ep_ip, re->ep_port);
-    }
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      Re *cur_re = &t->re_arr[i];
-      if (is_zero)
+      Re *peer = &rt->re_arr[idx];
+      if (peer->r2d || peer->ep_port != entry->ep_port
+          || memcmp (peer->ep_ip, entry->ep_ip, 16))
+        continue;
+      if (!zero && memcmp (peer->mac, entry->mac, 6))
         {
-          if (memcmp (cur_re->ep_ip, re->ep_ip, 16) == 0
-              && cur_re->ep_port == re->ep_port && cur_re->r2d == 0)
-            {
-              return;
-            }
+          if (!local && !entry->is_static)
+            return;
           continue;
         }
-      if (memcmp (cur_re->mac, re->mac, 6) != 0)
-        continue;
-      if ((cur_re->r2d > 0) != is_rel)
-        continue;
-      if (memcmp (cur_re->ep_ip, re->ep_ip, 16) != 0)
-        continue;
-      if (cur_re->ep_port != re->ep_port)
-        continue;
-      cur_re->tp_mask |= re->tp_mask;
-      cur_re->adv_m = re->adv_m;
-      cur_re->adv_loss = re->adv_loss;
-      if (is_rel)
-        cur_re->rt_m = re->rt_m;
-      else if (cur_re->rt_m == RT_F_INF && re->rt_m != RT_F_INF)
-        cur_re->rt_m = re->rt_m;
-      if (re->state == RT_DED)
-        {
-          cur_re->state = RT_DED;
-        }
-      else if (((is_rel && rel_proof_ok) || is_loc_inj)
-               && re->state == RT_ACT)
-        {
-          if (is_rel && cur_re->state != RT_ACT)
-            rt_adv_dirty_set (t);
-          cur_re->state = RT_ACT;
-        }
-      else if (cur_re->state != RT_ACT && cur_re->state != RT_DED)
-        {
-          cur_re->state = RT_PND;
-        }
-      if (MAC_IS_VAL (re->nhop_mac))
-        memcpy (cur_re->nhop_mac, re->nhop_mac, 6);
-      if (is_rel)
-        {
-          cur_re->path_len = re->path_len;
-          memcpy (cur_re->path, re->path, sizeof (cur_re->path));
-        }
-      bool pmtu_local = cur_re->r2d == 0;
-      if (re->mtu_lkg > 0 && !pmtu_local)
-        cur_re->mtu_lkg = re->mtu_lkg;
-      if (re->mtu_ukb > 0 && !pmtu_local)
-        cur_re->mtu_ukb = re->mtu_ukb;
-      if (re->prb_mtu > 0)
-        cur_re->prb_mtu = re->prb_mtu;
-      if (re->prb_id > 0)
-        cur_re->prb_id = re->prb_id;
-      if (re->prb_i_ts > 0)
-        cur_re->prb_i_ts = re->prb_i_ts;
-      if (re->prb_tx_ts > 0)
-        cur_re->prb_tx_ts = re->prb_tx_ts;
-      re_mtu_sync (t, cur_re);
-      if (is_rel)
-        {
-          if (re->state != RT_DED)
-            {
-              if (sys_ts > 0)
-                cur_re->pong_ts = sys_ts;
-              if (sys_ts > 0)
-                re_rx_note (cur_re, sys_ts);
-            }
-        }
-      else if (is_loc_inj && sys_ts > 0)
-        {
-          re_rx_ack (cur_re, sys_ts);
-        }
-      rt_map_mark (t);
+      peer->tp_mask |= entry->tp_mask;
+      peer->is_static |= entry->is_static;
+      rt_map_mark (rt);
       return;
     }
-  if (rt_cap_chk (t, 1))
-    {
-      Re ne = *re;
-      ne.pong_ts = sys_ts;
-      ne.rx_ts = sys_ts;
-      ne.unp_ts = 0;
-      ne.adv_ts = 0;
-      if (ne.r2d == 0 && !ne.is_static && !is_loc_inj)
-        ne.unp_ts = sys_ts;
-      if (ne.rto == 0)
-        ne.rto = RTO_INIT;
-      if (ne.r2d > 0)
-        ne.rt_m = ne.adv_m;
-      else if (ne.rt_m == 0)
-        ne.rt_m = RT_F_INF;
-      if (ne.adv_m == 0 && ne.rt_m != RT_F_INF)
-        ne.adv_m = ne.rt_m;
-      if (is_dir_obs)
-        {
-          ne.mtu_lkg = re_mtu_base (t, &ne);
-          ne.mtu_ukb = re_mtu_ub (t, &ne);
-        }
-      else if (ne.mtu_ukb == 0)
-        ne.mtu_ukb = (!t->mtu_probe && ne.r2d == 0) ? ne.mtu_lkg
-                                                    : re_mtu_ub (t, &ne);
-      ne.prb_i_ts = 0;
-      ne.mtu_st = MTU_ST_B;
-      re_mtu_sync (t, &ne);
-      if (is_dir_obs)
-        {
-          ne.state = RT_PND;
-        }
-      else if (is_rel && !rel_proof_ok)
-        {
-          ne.state = RT_PND;
-        }
-      t->re_arr[t->cnt++] = ne;
-      rt_map_mark (t);
-      if (is_rel && ne.state == RT_ACT)
-        rt_adv_dirty_set (t);
-    }
+  if (!rt_cap_chk (rt, 1))
+    return;
+  Re *peer = &rt->re_arr[rt->cnt++];
+  *peer = *entry;
+  peer->state = local ? RT_ACT : RT_PND;
+  peer->rt_m = local ? 0 : RT_F_INF;
+  peer->pnd_ts = now;
+  peer->rto = RTO_INIT;
+  re_mtu_sync (rt, peer);
+  rt_map_mark (rt);
 }
 
 bool
@@ -1458,9 +1173,9 @@ rt_dir_fnd (Rt *t, const uint8_t dst_mac[6], Re *out)
   out->ep_port = selected->ep_port;
   out->ver = selected->ver;
   out->sid = selected->sid;
-  out->adv_m = selected->adv_m;
-  out->adv_loss = selected->adv_loss;
   out->rt_m = selected->rt_m;
+  out->loss_pct = selected->loss_pct;
+  out->loss_ok = selected->loss_ok;
   memcpy (out->nhop_mac, selected->nhop_mac, 6);
   out->state = selected->state;
   out->is_static = selected->is_static;
@@ -1492,8 +1207,7 @@ rt_dir_fnd (Rt *t, const uint8_t dst_mac[6], Re *out)
 
 void
 rt_rtt_upd (Rt *t, const uint8_t peer_mac[6], const uint8_t ip[16],
-            uint16_t port, uint32_t rtt_ms, int64_t fwd_obs, bool has_fwd,
-            uint64_t sys_ts, bool live)
+            uint16_t port, uint32_t rtt_ms, uint64_t sys_ts)
 {
   if (rtt_ms == 0)
     rtt_ms = 1;
@@ -1507,114 +1221,78 @@ rt_rtt_upd (Rt *t, const uint8_t peer_mac[6], const uint8_t ip[16],
         continue;
       if (t->re_arr[i].ep_port != port)
         continue;
-      re_rtt_min_apply (&t->re_arr[i], rtt_ms, fwd_obs, has_fwd, sys_ts);
-      if (live)
-        {
-          re_rx_note (&t->re_arr[i], sys_ts);
-          (void)re_dir_activate (&t->re_arr[i], sys_ts);
-        }
+      re_rtt_min_apply (&t->re_arr[i], rtt_ms, 0, false, sys_ts);
       re_rto_upd (&t->re_arr[i], rtt_ms);
       rt_map_mark (t);
       return;
     }
 }
 
+Re *
+rt_probe_match (Rt *rt, const uint8_t mac[6], uint64_t token, uint64_t stamp,
+                const uint8_t ip[16], uint16_t port, uint64_t now)
+{
+  if (!rt || !mac || !ip || !token || !MAC_IS_VAL (mac))
+    return NULL;
+  for (uint32_t idx = 0; idx < rt->cnt; idx++)
+    {
+      Re *peer = &rt->re_arr[idx];
+      if (!peer->r2d && peer->attempts
+          && ((peer->prb_tok == token && peer->prb_wts == stamp)
+              || (peer->prb_retry_tok == token && peer->prb_retry_wts == stamp))
+          && now >= peer->attempt_ts
+          && !rt_ka_due (peer, now) && peer->ep_port == port
+          && !memcmp (peer->ep_ip, ip, 16)
+          && (mac_is_z (peer->mac) || !memcmp (peer->mac, mac, 6)))
+        return peer;
+    }
+  return NULL;
+}
+
 bool
 rt_ping_sample_upd (Rt *t, const uint8_t peer_mac[6], uint64_t prb_tok,
+                    uint64_t request_ts,
                     uint32_t rtt_ms, int64_t fwd_obs, bool has_fwd,
                     const uint8_t *ep_ip, uint16_t ep_port,
                     uint64_t sys_ts)
 {
-  if (!t || !peer_mac || prb_tok == 0)
+  Re *re = rt_probe_match (t, peer_mac, prb_tok, request_ts, ep_ip, ep_port,
+                           sys_ts);
+  if (!re || mac_is_z (re->mac) || !has_fwd || fwd_obs == RT_F_INF)
     return false;
   if (rtt_ms == 0)
     rtt_ms = 1;
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      Re *re = &t->re_arr[i];
-      if (re->r2d != 0)
-        continue;
-      if (memcmp (re->mac, peer_mac, 6) != 0)
-        continue;
-      if (re->prb_tok != prb_tok)
-        continue;
-      if (ep_ip
-          && (memcmp (re->ep_ip, ep_ip, 16) != 0
-              || re->ep_port != ep_port))
-        continue;
-      re_rtt_min_apply (re, rtt_ms, fwd_obs, has_fwd, sys_ts);
-      re_rx_note (re, sys_ts);
-      re->unp_ts = 0;
-      (void)re_dir_activate (re, sys_ts);
-      re_rto_upd (re, rtt_ms);
-      re->prb_tok_prv = re->prb_tok;
-      re->prb_tok = 0;
-      prb_win_note (re, re->prb_ts, false);
-      re_loss_upd (re, sys_ts);
-      rt_map_mark (t);
-      return true;
-    }
-  return false;
+  re_rtt_min_apply (re, rtt_ms, fwd_obs, has_fwd, sys_ts);
+  re_rx_note (re, sys_ts);
+  (void)re_dir_activate (re, sys_ts);
+  re_rto_upd (re, rtt_ms);
+  re->prb_tok = re->prb_retry_tok = 0;
+  prb_win_note (re, re->attempt_ts, true);
+  prb_win_note (re, re->attempt_ts, false);
+  re->attempts = 0;
+  re_loss_upd (re, sys_ts);
+  rt_map_mark (t);
+  return true;
 }
 
-static void
-rt_ep_reconcile (Rt *t, const uint8_t mac[6], const uint8_t ip[16],
-                 uint16_t port, int *zero_idx)
-{
-  *zero_idx = -1;
-  Re *roam = rt_dir_ep_roam_pick (t, mac, ip, port);
-  if (roam)
-    {
-      roam->ep_port = port;
-    }
-  else
-    {
-      for (uint32_t i = 0; i < t->cnt; i++)
-        {
-          Re *re = &t->re_arr[i];
-          if (re->r2d != 0 || !mac_is_z (re->mac))
-            continue;
-          if (memcmp (re->ep_ip, ip, 16) != 0)
-            continue;
-          if (re->ep_port != port)
-            continue;
-          *zero_idx = (int)i;
-          break;
-        }
-    }
-  if (*zero_idx < 0)
-    rt_zero_ep_rm (t, ip, port, false);
-  rt_dir_ep_rm_same_ip (t, mac, ip, port);
-}
 
 static void
 rt_ep_apply (Rt *t, Re *re, const uint8_t mac[6], uint8_t tp_mask,
              uint64_t sys_ts, bool id_changed)
 {
-  RtSt was_state = re->state;
-  bool was_act = was_state == RT_ACT;
-  bool has_alt = rt_dir_has_other_ep (t, mac, re->ep_ip, re->ep_port);
-  bool should_act = was_act;
-  if (!should_act && !has_alt)
-    should_act = true;
-  if (should_act)
-    (void)re_dir_activate_seen (re, sys_ts);
-  else
+  if (id_changed)
     {
       re->state = RT_PND;
-      if (re->pnd_ts == 0 || was_act || was_state != RT_PND)
-        re->pnd_ts = sys_ts;
+      re->pnd_ts = sys_ts;
+      re->rt_m = RT_F_INF;
+      re_metric_win_clear (re);
     }
-  if (!mac_is_z (mac))
-    re->unp_ts = 0;
   re_rx_note (re, sys_ts);
   if (tp_mask != 0)
     re->tp_mask |= tp_mask;
   memcpy (re->nhop_mac, mac, 6);
   re_mtu_sync (t, re);
   rt_map_mark (t);
-  if (should_act && (id_changed || !was_act))
-    rt_adv_dirty_set (t);
 }
 
 void
@@ -1630,28 +1308,19 @@ rt_ep_upd (Rt *t, const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
     return;
   if (!is_zero_mac && memcmp (mac, t->our_mac, 6) == 0)
     return;
-  if (!is_zero_mac)
-    rt_ep_reconcile (t, mac, ip, port, &zero_idx);
-  if (is_zero_mac)
-    {
-      for (uint32_t i = 0; i < t->cnt; i++)
-        {
-          if (memcmp (t->re_arr[i].ep_ip, ip, 16) == 0
-              && t->re_arr[i].r2d == 0)
-            {
-              return;
-            }
-        }
-    }
   for (uint32_t i = 0; i < t->cnt; i++)
     {
-      if (memcmp (t->re_arr[i].mac, mac, 6) != 0)
-        continue;
       if (t->re_arr[i].r2d != 0)
         continue;
       if (memcmp (t->re_arr[i].ep_ip, ip, 16) != 0)
         continue;
       if (t->re_arr[i].ep_port != port)
+        continue;
+      if (is_zero_mac)
+        return;
+      if (mac_is_z (t->re_arr[i].mac))
+        zero_idx = (int)i;
+      if (memcmp (t->re_arr[i].mac, mac, 6) != 0)
         continue;
       rt_ep_apply (t, &t->re_arr[i], mac, tp_mask, sys_ts, false);
       return;
@@ -1672,19 +1341,12 @@ rt_ep_upd (Rt *t, const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
       ne.ep_port = port;
       ne.r2d = 0;
       ne.tp_mask = tp_mask;
-      ne.state = is_zero_mac
-                   ? RT_PND
-                   : (rt_dir_has_other_ep (t, mac, ip, port) ? RT_PND
-                                                              : RT_ACT);
+      ne.state = RT_PND;
       ne.pnd_ts = sys_ts;
-      ne.pong_ts = is_zero_mac ? 0 : sys_ts;
       ne.rx_ts = is_zero_mac ? 0 : sys_ts;
-      ne.unp_ts = sys_ts;
       ne.rto = RTO_INIT;
       ne.sm_m = 0;
       ne.rt_m = RT_F_INF;
-      ne.adv_m = ne.rt_m;
-      ne.adv_loss = 0;
       ne.mtu_lkg = re_mtu_base (t, &ne);
       ne.mtu_ukb = re_mtu_ub (t, &ne);
       ne.mtu_st = MTU_ST_B;
@@ -1693,10 +1355,6 @@ rt_ep_upd (Rt *t, const uint8_t mac[6], const uint8_t ip[16], uint16_t port,
       memcpy (ne.nhop_mac, mac, 6);
       t->re_arr[t->cnt++] = ne;
       rt_map_mark (t);
-      if (!is_zero_mac && ne.state == RT_ACT)
-        {
-          rt_adv_dirty_set (t);
-        }
       if (!is_zero_mac)
         {
           char mac_str[INET6_ADDRSTRLEN] = { 0 };
@@ -1794,37 +1452,18 @@ rt_adv_dirty_set (Rt *t)
 Pth *
 rt_map_pick (Rt *t, RtMap *re, bool is_p2p)
 {
-  Pth *b_dir_pth = re->sel_dir_pth;
-  Pth *b_rel_pth = re->sel_rel_pth;
-  bool dir_ok = (b_dir_pth != NULL && pth_m (b_dir_pth) < RT_F_INF);
-  bool rel_ok = (b_rel_pth != NULL
-                 && pth_rel_tot_m (t->map, b_rel_pth) < RT_F_INF);
-  if (!is_p2p)
-    {
-      if (dir_ok && b_dir_pth->is_static)
-        return b_dir_pth;
-      if (rel_ok)
-        return b_rel_pth;
-      return NULL;
-    }
-  if (dir_ok)
-    return b_dir_pth;
-  if (re->has_pnd_dir && !rel_ok)
-    return NULL;
-  if (rel_ok)
-    return b_rel_pth;
-  return NULL;
+  (void)t;
+  if (re->sel_rel_pth)
+    return re->sel_rel_pth;
+  Pth *direct = re->sel_dir_pth;
+  return direct && (is_p2p || direct->is_static) && pth_m (direct) < RT_F_INF
+             ? direct : NULL;
 }
 
-int32_t
+int64_t
 rt_pth_metric (Rt *t, const Pth *pth)
 {
-  if (!t || !pth)
-    return RT_F_INF;
-  rt_map_ens (t);
-  if (pth->r2d == 0)
-    return pth_m (pth);
-  return pth_rel_tot_m (t->map, pth);
+  return t && pth ? pth_m (pth) : RT_F_INF;
 }
 
 RtDec
@@ -2339,145 +1978,39 @@ rt_emsg_hnd (Rt *t, const uint8_t ip[16], uint16_t port, size_t atmpt_plen,
 void
 rt_unr_hnd (Rt *t, const uint8_t ip[16], uint16_t port, uint64_t sys_ts)
 {
-  if (!t || !ip)
-    return;
-  bool is_mod = false;
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      Re *re = &t->re_arr[i];
-      if (memcmp (re->ep_ip, ip, 16) != 0)
-        continue;
-      if (re->ep_port != port)
-        continue;
-      if (re->pong_ts > 0 && sys_ts >= re->pong_ts
-          && (sys_ts - re->pong_ts) <= RT_KA_INTV)
-        {
-          re->tx_ts = sys_ts;
-          continue;
-        }
-      bool was_live = re->state == RT_ACT;
-      re->state = RT_PND;
-      re->rt_m = RT_F_INF;
-      re->sm_m = RT_M_INF;
-      re_metric_win_clear (re);
-      re->tx_ts = sys_ts;
-      if (was_live)
-        is_mod = true;
-    }
-  if (is_mod)
-    rt_map_mark (t);
+  rt_tx_ack (t, ip, port, sys_ts);
 }
 
 void
-rt_prn_st (Rt *t, const Cfg *cfg, uint64_t sys_ts)
+rt_prn_st (Rt *rt, const Cfg *cfg, uint64_t now)
 {
-  uint32_t old_cnt = t->cnt;
-  uint32_t wr_idx = 0;
-  bool any_ded = false;
-  bool is_mod = false;
-  rt_map_ens (t);
-  for (uint32_t rd_idx = 0; rd_idx < t->cnt; rd_idx++)
+  uint32_t keep = 0;
+  for (uint32_t idx = 0; idx < rt->cnt; idx++)
     {
-      Re *re = &t->re_arr[rd_idx];
-      bool is_rel = (re->r2d != 0);
-      uint64_t stl_ts = is_rel ? RT_REL_STL : RT_STL_TS;
-      uint64_t ded_ts = is_rel ? RT_REL_DED : RT_DED_TS;
-      if (!is_rel && re_metric_refresh (re, sys_ts))
-        is_mod = true;
-      if (!is_rel && re->state == RT_ACT && !mac_is_z (re->mac)
-          && memcmp (re->mac, t->our_mac, 6) != 0
-          && rt_ka_dead (re, sys_ts))
+      Re *peer = &rt->re_arr[idx];
+      if (!peer->r2d && memcmp (peer->mac, cfg->mac, 6))
         {
-          if (rt_dir_is_sel (t, re))
-            any_ded = true;
-          re->state = RT_PND;
-          re->pnd_ts = sys_ts;
-          is_mod = true;
+          if (!cfg->p2p && !peer->is_static && peer->attempted)
+            continue;
+          if (peer->state != RT_DED && rt_ka_dead (peer, now))
+            {
+              peer->state = RT_DED;
+              peer->pnd_ts = now;
+              peer->rt_m = RT_F_INF;
+              re_metric_win_clear (peer);
+              rt_map_mark (rt);
+            }
+          if (!peer->is_static && peer->state != RT_ACT
+              && now > peer->pnd_ts && now - peer->pnd_ts > RT_DED_TS)
+            continue;
         }
-      if (is_rel && re->state != RT_DED)
-        {
-          RtSt nh_st = rt_nhop_st (t, re->nhop_mac);
-          if (nh_st == RT_DED)
-            {
-              if (re->state == RT_ACT)
-                any_ded = true;
-              re->state = RT_DED;
-              re->rt_m = RT_F_INF;
-              re->sm_m = RT_M_INF;
-              re_metric_win_clear (re);
-              is_mod = true;
-            }
-          else if (re->state == RT_ACT && nh_st == RT_PND)
-            {
-              if (re->state == RT_ACT)
-                any_ded = true;
-              re->state = RT_PND;
-              re->rt_m = RT_F_INF;
-              re->sm_m = RT_M_INF;
-              re_metric_win_clear (re);
-              re->pnd_ts = sys_ts;
-              is_mod = true;
-            }
-          else if (re->state == RT_PND && nh_st == RT_ACT
-                   && re->adv_m < RT_F_INF && re->rx_ts > 0
-                   && sys_ts >= re->rx_ts
-                   && (sys_ts - re->rx_ts) <= RT_DED_TS)
-            {
-              rt_adv_dirty_set (t);
-              re->state = RT_ACT;
-              re->rt_m = re->adv_m;
-              is_mod = true;
-            }
-        }
-      if (sys_ts > re->rx_ts)
-        {
-          uint64_t age = sys_ts - re->rx_ts;
-          if (!is_rel && age > stl_ts)
-            {
-              if (re->state != RT_DED)
-                {
-                  if (rt_dir_is_sel (t, re))
-                    any_ded = true;
-                  re->state = RT_DED;
-                  re->rt_m = RT_F_INF;
-                  re->sm_m = RT_M_INF;
-                  re_metric_win_clear (re);
-                  is_mod = true;
-                }
-              else
-                {
-                  re->state = RT_DED;
-                  re->rt_m = RT_F_INF;
-                  re->sm_m = RT_M_INF;
-                  re_metric_win_clear (re);
-                }
-            }
-          if (!re->is_static)
-            {
-              bool adv_fresh = re->unp_ts > 0 && re->adv_ts > 0
-                               && sys_ts >= re->adv_ts
-                               && (sys_ts - re->adv_ts) <= RT_DED_TS;
-              if (!adv_fresh)
-                {
-                  if (age > ded_ts)
-                    continue;
-                  if (!is_rel && re->sm_m >= RT_M_INF && age > RT_GHS_TS)
-                    {
-                      is_mod = true;
-                      continue;
-                    }
-                }
-            }
-        }
-      t->re_arr[wr_idx++] = *re;
+      if (keep != idx)
+        rt->re_arr[keep] = *peer;
+      keep++;
     }
-  t->cnt = wr_idx;
-  if (t->cnt != old_cnt)
-    is_mod = true;
-  if (is_mod)
-    rt_map_mark (t);
-  if (any_ded)
-    rt_adv_dirty_set (t);
+  if (keep != rt->cnt)
+    rt_map_mark (rt);
+  rt->cnt = keep;
 }
 
 void
@@ -2528,7 +2061,7 @@ rt_ep_tp_mask (const Rt *t, const uint8_t ip[16], uint16_t port)
   for (uint32_t i = 0; i < t->cnt; i++)
     {
       const Re *re = &t->re_arr[i];
-      if (re->r2d != 0 || re->state == RT_DED)
+      if (re->r2d != 0 || (re->state == RT_DED && !re->is_static))
         continue;
       if (memcmp (re->ep_ip, ip, 16) != 0 || re->ep_port != port)
         continue;
@@ -2548,7 +2081,8 @@ rt_ep_peer_mac (const Rt *t, const uint8_t ip[16], uint16_t port,
   for (uint32_t i = 0; i < t->cnt; i++)
     {
       const Re *re = &t->re_arr[i];
-      if (re->r2d != 0 || re->state == RT_DED || mac_is_z (re->mac))
+      if (re->r2d != 0 || (re->state == RT_DED && !re->is_static)
+          || mac_is_z (re->mac))
         continue;
       if (memcmp (re->ep_ip, ip, 16) != 0 || re->ep_port != port)
         continue;
@@ -2571,7 +2105,7 @@ rt_peer_ep_fnd (const Rt *t, const uint8_t peer_mac[6], uint8_t out_ip[16],
   for (uint32_t i = 0; i < t->cnt; i++)
     {
       const Re *re = &t->re_arr[i];
-      if (re->r2d != 0 || re->state == RT_DED)
+      if (re->r2d != 0 || (re->state == RT_DED && !re->is_static))
         continue;
       if (memcmp (re->mac, peer_mac, 6) != 0)
         continue;
@@ -2623,31 +2157,6 @@ rt_src_upd_auth (Rt *t, const uint8_t mac[6],
 }
 
 void
-rt_dir_adv_note (Rt *t, const uint8_t mac[6], const uint8_t ip[16],
-                 uint16_t port, uint64_t sys_ts)
-{
-  if (!t || !mac || !ip)
-    return;
-  for (uint32_t i = 0; i < t->cnt; i++)
-    {
-      Re *re = &t->re_arr[i];
-      if (re->r2d != 0)
-        continue;
-      if (memcmp (re->mac, mac, 6) != 0)
-        continue;
-      if (memcmp (re->ep_ip, ip, 16) != 0)
-        continue;
-      if (re->ep_port != port)
-        continue;
-      if (re->unp_ts > 0 && re->adv_ts > 0 && sys_ts > re->adv_ts
-          && (sys_ts - re->adv_ts) > RT_DED_TS)
-        re->unp_ts = sys_ts;
-      re->adv_ts = sys_ts;
-      return;
-    }
-}
-
-void
 rt_dir_hint_prune (Rt *t, const uint8_t mac[6])
 {
   if (!t || !mac || !MAC_IS_VAL (mac))
@@ -2660,7 +2169,7 @@ rt_dir_hint_prune (Rt *t, const uint8_t mac[6])
     {
       Re *re = &t->re_arr[rd_idx];
       bool is_rm = re->r2d == 0 && memcmp (re->mac, mac, 6) == 0
-                   && !re->is_static;
+                   && !re->is_static && re->state != RT_ACT;
       if (is_rm)
         {
           is_mod = true;
@@ -2723,11 +2232,12 @@ rt_adm_sess (Rt *t, const uint8_t mac[6], uint64_t new_sid, uint64_t sys_ts)
       if (memcmp (re->mac, mac, 6) != 0)
         continue;
       re->sid = new_sid;
-      re->adv_m = RT_F_INF;
       if (re->r2d == 0)
         {
           re->rt_m = RT_F_INF;
+          re_metric_win_clear (re);
           re->state = RT_PND;
+          re->pnd_ts = sys_ts;
         }
     }
   SrcEnt *se = src_fnd (t, (uint8_t *)mac);

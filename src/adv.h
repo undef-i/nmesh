@@ -3,62 +3,56 @@
 #include "crypto.h"
 #include "route.h"
 #include "udp.h"
-#include <stddef.h>
-#include <stdint.h>
-
 
 typedef struct Adm Adm;
+typedef struct AdvSes AdvSes;
 
 typedef struct
 {
   uint8_t mac[6];
-  uint64_t sid;
-  uint32_t tx_nxt;
-  uint32_t rx_last;
-  uint32_t unack_seq;
-  uint64_t unack_ts;
-  uint8_t *unack_buf;
-  size_t unack_len;
-  bool unack_retx;
-  uint64_t srtt_ms;
-  uint64_t rttvar_ms;
-  uint64_t rto_ms;
-  AdvEnt *sent;
-  uint32_t sent_cnt;
-  uint32_t sent_cap;
-  AdvEnt *pend;
-  uint32_t pend_cnt;
-  bool acc;
-} AdvSes;
+  int64_t delay;
+  uint8_t loss;
+  uint16_t mtu;
+} Link;
+
+typedef struct Lsa
+{
+  uint8_t mac[6];
+  uint64_t seq;
+  uint64_t received;
+  uint8_t *wire;
+  uint32_t len;
+  Link *links;
+  uint8_t *delta;
+  uint32_t delta_len;
+  uint64_t delta_base;
+  uint32_t count;
+  UT_hash_handle hh;
+} Lsa;
 
 typedef struct Adv
 {
-  AdvSes *ses;
-  uint32_t cnt;
-  uint32_t cap;
+  AdvSes *sessions;
+  Lsa *db;
   uint64_t last_rev;
+  uint64_t revision;
+  uint64_t sequence;
+  uint32_t packet;
+  bool publish;
+  bool recalc;
+  bool fallback;
 } Adv;
 
-void adv_init (Adv *a);
-void adv_free (Adv *a);
-AdvSes *adv_ses_get (Adv *a, const uint8_t mac[6], uint64_t sid);
-void adv_ses_drop (Adv *a, const uint8_t mac[6]);
-void adv_tick (Udp *udp, Cry *cry_ctx, Rt *rt, const Cfg *cfg, Adv *a,
-               uint64_t now, const Adm *adm);
-int adv_on_upd (Adv *a, const uint8_t src_mac[6], const uint8_t *pt,
-                size_t pt_len, uint32_t *ack_seq);
-int adv_on_ack (Adv *a, const uint8_t src_mac[6], const uint8_t *pt,
-                size_t pt_len, uint64_t now);
-uint8_t *adv_ack_bld (Cry *s, uint32_t seq, const uint8_t dst_mac[6],
-                      uint8_t *buf, size_t *out_len);
-
-size_t adv_ent_ser (uint8_t *dst, const AdvEnt *src);
-int adv_ent_des (AdvEnt *dst, const uint8_t *src, size_t avail);
-uint32_t adv_set_bld (Rt *rt, const uint8_t our_mac[6], bool self_dir_ok,
-                      bool dst_no_dir, bool is_p2p,
-                      const uint8_t tgt_mac[6], AdvEnt *out,
-                      uint32_t max_cnt);
-int adv_import (const uint8_t *pt, size_t pt_len, const uint8_t src_ip[16],
-                uint16_t src_port, const uint8_t src_mac_hint[6],
-                const uint8_t our_mac[6], Rt *rt, PPool *pool,
-                bool allow_dir_hint, uint64_t sys_ts, bool *is_mod);
+bool spf_run (Rt *rt, Lsa *db, bool *fallback);
+void adv_init (Adv *adv);
+void adv_free (Adv *adv);
+void adv_ses_drop (Adv *adv, const uint8_t mac[6]);
+void adv_tick (Udp *udp, Cry *cry, Rt *rt, const Cfg *cfg, Adv *adv,
+               uint64_t now, Adm *adm);
+int adv_on_upd (Adv *adv, Rt *rt, const Cfg *cfg, PPool *pool,
+                const uint8_t src[6], const uint8_t *data, size_t len,
+                uint64_t now, uint64_t *ack);
+void adv_on_ack (Adv *adv, const uint8_t src[6], const uint8_t *data,
+                 size_t len, uint64_t now);
+uint8_t *adv_ack_bld (Cry *cry, uint64_t seq, const uint8_t dst[6],
+                      uint8_t *buf, size_t *len);
